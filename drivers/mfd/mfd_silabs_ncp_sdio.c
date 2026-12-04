@@ -138,14 +138,14 @@ static void ncp_sdio_rx_parse(const struct device *dev, size_t xfer_len)
 		return;
 	}
 
-	(void)memcpy(sli_cpc_frame_get_header(frame), &data->rx_buf[offset], SLI_CPC_HEADER_SIZE);
+	(void)memcpy(&frame->hdr, &data->rx_buf[offset], SLI_CPC_HEADER_SIZE);
 	offset += SLI_CPC_HEADER_SIZE;
 
-	if (!sli_cpc_header_is_size_valid(sli_cpc_frame_get_header(frame))) {
+	if (!sli_cpc_header_is_size_valid(&frame->hdr)) {
 		LOG_ERR("%s: invalid payload size", dev->name);
 		goto drop;
 	}
-	payload_len = sli_cpc_header_get_payload_size(sli_cpc_frame_get_header(frame));
+	payload_len = sli_cpc_header_get_payload_size(&frame->hdr);
 	if (offset + ROUND_UP(payload_len, NCP_SDIO_ALIGN) > xfer_len) {
 		LOG_ERR("%s: payload exceeds the transfer length", dev->name);
 		goto drop;
@@ -264,10 +264,10 @@ static bool ncp_sdio_tx(const struct device *dev)
 
 	(void)memset(hdr_block, 0, sizeof(*hdr_block));
 	hdr_block->frame_count = 1;
-	(void)memcpy(&data->tx_buf[offset], sli_cpc_frame_get_header(frame), SLI_CPC_HEADER_SIZE);
+	(void)memcpy(&data->tx_buf[offset], &frame->hdr, SLI_CPC_HEADER_SIZE);
 	offset += SLI_CPC_HEADER_SIZE;
 
-	payload_len = sli_cpc_header_get_payload_size(sli_cpc_frame_get_header(frame));
+	payload_len = sli_cpc_header_get_payload_size(&frame->hdr);
 	if (payload_len > 0U) {
 		ncp_copy_from_chain(&data->tx_buf[offset], frame->payload, payload_len);
 		offset += payload_len;

@@ -234,7 +234,7 @@ static bool ncp_uart_rx_header(const struct device *dev)
 		return false;
 	}
 	if (blk[0] != NCP_UART_PREAMBLE ||
-	    sli_cpc_get_crc_sw(&blk[1], SLI_CPC_HEADER_SIZE) !=
+	    sli_cpc_crc(&blk[1], SLI_CPC_HEADER_SIZE) !=
 		    sys_get_le16(&blk[1 + SLI_CPC_HEADER_SIZE])) {
 		/* Not the start of a frame, slide by one byte */
 		(void)ring_buf_get(&data->rx_rb, blk, 1);
@@ -251,7 +251,7 @@ static bool ncp_uart_rx_header(const struct device *dev)
 	(void)ring_buf_get(&data->rx_rb, blk, sizeof(blk));
 	LOG_HEXDUMP_DBG(blk, sizeof(blk), "rx header");
 
-	hdr = sli_cpc_frame_get_header(frame);
+	hdr = &frame->hdr;
 	(void)memcpy(hdr, &blk[1], SLI_CPC_HEADER_SIZE);
 	if (!sli_cpc_header_is_size_valid(hdr)) {
 		LOG_ERR("%s: invalid payload size", dev->name);
@@ -330,17 +330,17 @@ static bool ncp_uart_rx_crc(const struct device *dev)
 {
 	struct ncp_uart_data *data = dev->data;
 	sl_cpc_frame_t *frame = data->rx_frame;
-	uint16_t crc_le;
+	uint16_t crc;
 
-	if (ring_buf_size_get(&data->rx_rb) < sizeof(crc_le)) {
+	if (ring_buf_size_get(&data->rx_rb) < sizeof(frame->payload_csum_le)) {
 		return false;
 	}
-	(void)ring_buf_get(&data->rx_rb, (uint8_t *)&crc_le, sizeof(crc_le));
-	frame->payload_csum = sys_le16_to_cpu(crc_le);
-	frame->payload_csum_is_valid = frame->payload_csum == data->rx_crc;
+	(void)ring_buf_get(&data->rx_rb, frame->payload_csum_le, sizeof(frame->payload_csum_le));
+	crc = sys_get_le16(frame->payload_csum_le);
+	frame->payload_csum_is_valid = crc == data->rx_crc;
 	if (!frame->payload_csum_is_valid) {
-		LOG_WRN("%s: payload CRC mismatch: 0x%04x, expected 0x%04x", dev->name,
-			frame->payload_csum, data->rx_crc);
+		LOG_WRN("%s: payload CRC mismatch: 0x%04x, expected 0x%04x", dev->name, crc,
+			data->rx_crc);
 	}
 	ncp_uart_rx_deliver(data);
 
@@ -439,20 +439,20 @@ static void ncp_uart_tx(const struct device *dev)
 		return;
 	}
 
-	hdr = sli_cpc_frame_get_header(frame);
+	hdr = &frame->hdr;
 	buf[0] = NCP_UART_PREAMBLE;
 	(void)memcpy(&buf[1], hdr, SLI_CPC_HEADER_SIZE);
-	crc = sli_cpc_get_crc_sw(&buf[1], SLI_CPC_HEADER_SIZE);
+	crc = sli_cpc_crc(&buf[1], SLI_CPC_HEADER_SIZE);
 	sys_put_le16(crc, &buf[1 + SLI_CPC_HEADER_SIZE]);
 
 	payload_len = sli_cpc_header_get_payload_size(hdr);
 	if (payload_len > 0U) {
 		ncp_copy_from_chain(&buf[len], frame->payload, payload_len);
-		crc = sli_cpc_get_crc_sw(&buf[len], payload_len);
+		crc = sli_cpc_crc(&buf[len], payload_len);
 		len += payload_len;
 		sys_put_le16(crc, &buf[len]);
 		len += NCP_UART_CRC_SIZE;
-		frame->payload_csum = crc;
+		sys_put_le16(crc, frame->payload_csum_le);
 		frame->payload_csum_is_valid = true;
 	}
 

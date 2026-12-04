@@ -8,6 +8,7 @@
 #include <zephyr/logging/log.h>
 
 #include "mfd_silabs_ncp.h"
+#include "sli_cpc_port_pm.h"
 
 LOG_MODULE_REGISTER(mfd_silabs_ncp, CONFIG_MFD_LOG_LEVEL);
 
@@ -73,6 +74,9 @@ int ncp_bus_start(struct ncp_common *common, const sli_cpc_drv_ops_t *ops)
 		.is_secondary = false,
 		.rx_frame_pool_count = CONFIG_MFD_SILABS_NCP_RX_FRAME_POOL_COUNT,
 		.tx_frame_pool_count = CONFIG_MFD_SILABS_NCP_TX_FRAME_POOL_COUNT,
+		.task_priority = osPriorityAboveNormal3,
+		.task_stack_ptr = common->cpc_stack,
+		.task_stack_len = K_KERNEL_STACK_SIZEOF(common->cpc_stack),
 	};
 	sl_status_t status;
 
@@ -90,6 +94,16 @@ int ncp_bus_start(struct ncp_common *common, const sli_cpc_drv_ops_t *ops)
 	}
 
 	return 0;
+}
+
+void sli_cpc_port_pm_runtime_get(const sl_cpc_bus_t *bus)
+{
+	ARG_UNUSED(bus);
+}
+
+void sli_cpc_port_pm_runtime_put(const sl_cpc_bus_t *bus)
+{
+	ARG_UNUSED(bus);
 }
 
 void ncp_refill_rx(struct ncp_common *common)
@@ -139,7 +153,7 @@ void ncp_drop_rx_frame(sl_cpc_frame_t *frame)
 
 	if (frame->payload != NULL) {
 		sli_cpc_buffer_chain_release(&frame->ep->rx_buffer_queue, frame->payload,
-					     frame->ep->mtu);
+					     frame->ep->mtu.local);
 		frame->payload = NULL;
 	}
 	sli_cpc_frame_put_ref(&frame);

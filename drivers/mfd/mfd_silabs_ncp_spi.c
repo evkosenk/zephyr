@@ -248,9 +248,9 @@ static void ncp_spi_start_header(const struct device *dev)
 	data->rx_dropped = false;
 
 	if (data->tx != NULL) {
-		data->tx_len = sli_cpc_header_get_payload_size(sli_cpc_frame_get_header(data->tx));
-		(void)memcpy(data->tx_hdr, sli_cpc_frame_get_header(data->tx), SLI_CPC_HEADER_SIZE);
-		crc = sli_cpc_get_crc_sw(data->tx_hdr, SLI_CPC_HEADER_SIZE);
+		data->tx_len = sli_cpc_header_get_payload_size(&data->tx->hdr);
+		(void)memcpy(data->tx_hdr, &data->tx->hdr, SLI_CPC_HEADER_SIZE);
+		crc = sli_cpc_crc(data->tx_hdr, SLI_CPC_HEADER_SIZE);
 		sys_put_le16(crc, &data->tx_hdr[SLI_CPC_HEADER_SIZE]);
 	} else {
 		(void)memset(data->tx_hdr, 0, sizeof(data->tx_hdr));
@@ -286,20 +286,20 @@ static void ncp_spi_header_done(const struct device *dev)
 		return;
 	}
 
-	crc = sli_cpc_get_crc_sw(data->rx_hdr, SLI_CPC_HEADER_SIZE);
+	crc = sli_cpc_crc(data->rx_hdr, SLI_CPC_HEADER_SIZE);
 	if (crc != sys_get_le16(&data->rx_hdr[SLI_CPC_HEADER_SIZE])) {
 		LOG_WRN("%s: invalid header checksum", dev->name);
 		return;
 	}
 
-	(void)memcpy(sli_cpc_frame_get_header(rx), data->rx_hdr, SLI_CPC_HEADER_SIZE);
-	if (!sli_cpc_header_is_size_valid(sli_cpc_frame_get_header(rx))) {
+	(void)memcpy(&rx->hdr, data->rx_hdr, SLI_CPC_HEADER_SIZE);
+	if (!sli_cpc_header_is_size_valid(&rx->hdr)) {
 		LOG_WRN("%s: invalid payload size", dev->name);
 		return;
 	}
 
 	data->rx_valid = true;
-	data->rx_len = sli_cpc_header_get_payload_size(sli_cpc_frame_get_header(rx));
+	data->rx_len = sli_cpc_header_get_payload_size(&rx->hdr);
 
 	/* Bind the endpoint and allocate the payload chain */
 	status = sli_cpc_alloc_rx_payload(&data->common.cpc_bus, rx);
@@ -335,7 +335,7 @@ static void ncp_spi_start_payload(const struct device *dev)
 			ncp_spi_abort(dev);
 			return;
 		}
-		data->tx_csum_le = sys_cpu_to_le16(data->tx->payload_csum);
+		(void)memcpy(&data->tx_csum_le, data->tx->payload_csum_le, NCP_SPI_CSUM_SIZE);
 		data->tx_bufs[count].buf = &data->tx_csum_le;
 		data->tx_bufs[count].len = NCP_SPI_CSUM_SIZE;
 		count++;
@@ -390,9 +390,9 @@ static void ncp_spi_payload_done(const struct device *dev)
 
 	if (data->rx_valid && !data->rx_dropped) {
 		if (data->rx_len > 0U) {
-			rx->payload_csum = sys_le16_to_cpu(data->rx_csum_le);
+			(void)memcpy(rx->payload_csum_le, &data->rx_csum_le, NCP_SPI_CSUM_SIZE);
 			rx->payload_csum_is_valid =
-				sli_cpc_get_csum_payload(rx->payload) == rx->payload_csum;
+				sli_cpc_crc_buf(rx->payload) == sys_le16_to_cpu(data->rx_csum_le);
 		} else {
 			rx->payload_csum_is_valid = true;
 		}
@@ -546,7 +546,7 @@ static uint32_t ncp_spi_drv_write(sl_cpc_bus_t *bus, sli_cpc_frame_list_t *frame
 
 	SLI_CPC_FRAME_LIST_FOR_EACH(frames, frame) {
 		if (frame->payload != NULL && !frame->payload_csum_is_valid) {
-			frame->payload_csum = sli_cpc_get_csum_payload(frame->payload);
+			sys_put_le16(sli_cpc_crc_buf(frame->payload), frame->payload_csum_le);
 			frame->payload_csum_is_valid = true;
 		}
 	}

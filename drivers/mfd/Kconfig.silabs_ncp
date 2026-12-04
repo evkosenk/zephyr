@@ -102,6 +102,13 @@ config MFD_SILABS_NCP_WQ_PRIORITY
 	  NUM_COOP_PRIORITIES, which K_PRIO_COOP() maps to the preemptible
 	  priority 0: the driver checks it at build time.
 
+config MFD_SILABS_NCP_CPC_STACK_SIZE
+	int "Stack size of the CPC core thread of a silabs,ncp device"
+	default 2048
+	help
+	  The CPC core runs one thread per silabs,ncp device, on top of the
+	  CMSIS RTOS v2 API. It must not exceed CMSIS_V2_THREAD_MAX_STACK_SIZE.
+
 config MFD_SILABS_NCP_RX_FRAME_POOL_COUNT
 	int "Number of RX frames of a CPC bus"
 	default 20

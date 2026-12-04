@@ -38,6 +38,8 @@ struct ncp_common {
 	struct k_work_q wq;
 	/* Stack of the work queue */
 	K_KERNEL_STACK_MEMBER(wq_stack, CONFIG_MFD_SILABS_NCP_WQ_STACK_SIZE);
+	/* Stack of the thread of the CPC core for this bus */
+	K_KERNEL_STACK_MEMBER(cpc_stack, CONFIG_MFD_SILABS_NCP_CPC_STACK_SIZE);
 	const struct device *dev;
 	/* Runs the transport on the work queue */
 	struct k_work_delayable work;
