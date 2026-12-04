@@ -33,7 +33,17 @@ properties:
     type: phandle-array
     description: |
       Optional wake line driven by the host to wake the co-processor from
-      sleep before a transaction.
+      sleep before a transaction. The line is active low and driven by its
+      physical level: the host drives it low before it transmits and high
+      when it has nothing left to transmit, which lets the co-processor
+      sleep. The co-processor is kept awake during the initialization.
+
+  wake-delay-us:
+    type: int
+    description: |
+      Delay between the assertion of the wake line and the first frame.
+      Without this property, the host waits until the co-processor
+      confirms that it is awake, which the co-processor must support.
 
   reset-gpios:
     type: phandle-array
