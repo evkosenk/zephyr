@@ -606,7 +606,7 @@ static int ncp_uart_init(const struct device *dev)
 		return -ENODEV;
 	}
 
-	ret = ncp_common_init(&data->common, dev, ncp_uart_work_handler);
+	ret = ncp_common_init(&data->common, dev, cfg->uart, ncp_uart_work_handler);
 	if (ret < 0) {
 		return ret;
 	}

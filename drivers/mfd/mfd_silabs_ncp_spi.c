@@ -621,7 +621,7 @@ static int ncp_spi_init(const struct device *dev)
 		return -ENODEV;
 	}
 
-	ret = ncp_common_init(&data->common, dev, ncp_spi_work_handler);
+	ret = ncp_common_init(&data->common, dev, cfg->spi.bus, ncp_spi_work_handler);
 	if (ret < 0) {
 		return ret;
 	}

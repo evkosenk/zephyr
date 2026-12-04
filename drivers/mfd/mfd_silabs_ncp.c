@@ -6,6 +6,7 @@
  */
 
 #include <zephyr/logging/log.h>
+#include <zephyr/pm/device_runtime.h>
 
 #include "mfd_silabs_ncp.h"
 #include "sli_cpc_port_pm.h"
@@ -47,13 +48,14 @@ int mfd_silabs_ncp_wq_reschedule(const struct device *dev, struct k_work_delayab
 }
 
 int ncp_common_init(struct ncp_common *common, const struct device *dev,
-		    k_work_handler_t handler)
+		    const struct device *bus_dev, k_work_handler_t handler)
 {
 	const struct k_work_queue_config cfg = {
 		.name = dev->name,
 	};
 
 	common->dev = dev;
+	common->bus_dev = bus_dev;
 	sli_cpc_frame_list_init(&common->tx_queue);
 	sli_cpc_frame_list_init(&common->tx_done);
 	sli_cpc_frame_list_init(&common->rx_free);
@@ -96,14 +98,31 @@ int ncp_bus_start(struct ncp_common *common, const sli_cpc_drv_ops_t *ops)
 	return 0;
 }
 
+/*
+ * Called by the core from the initialization of the bus and from its thread,
+ * never from an interrupt.
+ */
 void sli_cpc_port_pm_runtime_get(const sl_cpc_bus_t *bus)
 {
-	ARG_UNUSED(bus);
+	const struct ncp_common *common = CONTAINER_OF(bus, struct ncp_common, cpc_bus);
+	int ret;
+
+	ret = pm_device_runtime_get(common->bus_dev);
+	if (ret < 0) {
+		LOG_ERR("%s: cannot resume %s: %d", common->dev->name, common->bus_dev->name, ret);
+	}
 }
 
 void sli_cpc_port_pm_runtime_put(const sl_cpc_bus_t *bus)
 {
-	ARG_UNUSED(bus);
+	const struct ncp_common *common = CONTAINER_OF(bus, struct ncp_common, cpc_bus);
+	int ret;
+
+	ret = pm_device_runtime_put(common->bus_dev);
+	if (ret < 0) {
+		LOG_ERR("%s: cannot release %s: %d", common->dev->name, common->bus_dev->name,
+			ret);
+	}
 }
 
 void ncp_refill_rx(struct ncp_common *common)

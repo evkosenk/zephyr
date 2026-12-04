@@ -42,6 +42,8 @@ struct ncp_common {
 	/* Stack of the thread of the CPC core for this bus */
 	K_KERNEL_STACK_MEMBER(cpc_stack, CONFIG_MFD_SILABS_NCP_CPC_STACK_SIZE);
 	const struct device *dev;
+	/* Controller of the bus the co-processor sits on */
+	const struct device *bus_dev;
 	/* Runs the transport on the work queue */
 	struct k_work_delayable work;
 	/* The CPC bus is started */
@@ -58,11 +60,12 @@ struct ncp_common {
 
 /*
  * Initialize the common data of a "silabs,ncp" device and start its work queue,
- * with the given work handler. Called by the transports at the beginning of
- * their device initialization, before anything can schedule work.
+ * with the given work handler. bus_dev is the controller of the bus of the
+ * device. Called by the transports at the beginning of their device
+ * initialization, before anything can schedule work.
  */
 int ncp_common_init(struct ncp_common *common, const struct device *dev,
-		    k_work_handler_t handler);
+		    const struct device *bus_dev, k_work_handler_t handler);
 
 /*
  * Initialize and start the CPC bus with the given driver operations. Called by

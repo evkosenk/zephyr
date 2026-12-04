@@ -558,7 +558,7 @@ static int ncp_sdio_init(const struct device *dev)
 		return -ENODEV;
 	}
 
-	ret = ncp_common_init(&data->common, dev, ncp_sdio_work_handler);
+	ret = ncp_common_init(&data->common, dev, cfg->sdhc, ncp_sdio_work_handler);
 	if (ret < 0) {
 		return ret;
 	}
