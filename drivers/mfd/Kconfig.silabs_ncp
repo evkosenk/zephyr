@@ -6,6 +6,8 @@ menuconfig MFD_SILABS_NCP
 	default y
 	depends on DT_HAS_SILABS_NCP_ENABLED
 	select SILABS_CPC
+	select SILABS_CPC_SLEEPY_REMOTE if GPIO && \
+		$(dt_compat_any_has_prop,$(DT_COMPAT_SILABS_NCP),wake-gpios)
 	select EXPERIMENTAL
 	help
 	  Enable the driver for Silicon Labs network co-processors. The host

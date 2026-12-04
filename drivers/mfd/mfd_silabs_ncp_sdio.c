@@ -72,7 +72,7 @@ struct ncp_sdio_hdr_block {
 
 struct ncp_sdio_config {
 	const struct device *sdhc;
-	struct gpio_dt_spec wake;
+	struct ncp_wake_config wake;
 	struct gpio_dt_spec reset;
 };
 
@@ -570,12 +570,9 @@ static int ncp_sdio_init(const struct device *dev)
 		}
 	}
 
-	if (cfg->wake.port != NULL) {
-		/* Keep the co-processor awake for now */
-		ret = gpio_pin_configure_dt(&cfg->wake, GPIO_OUTPUT_ACTIVE);
-		if (ret < 0) {
-			return ret;
-		}
+	ret = ncp_wake_hold(&cfg->wake);
+	if (ret < 0) {
+		return ret;
 	}
 
 	ret = ncp_sdio_card_init(dev);
@@ -583,14 +580,14 @@ static int ncp_sdio_init(const struct device *dev)
 		return ret;
 	}
 
-	return ncp_bus_start(&data->common, &ncp_sdio_drv_ops);
+	return ncp_bus_start(&data->common, &ncp_sdio_drv_ops, &cfg->wake);
 }
 
 #define NCP_SDIO_DEFINE(inst)                                                                      \
 	static struct ncp_sdio_data ncp_sdio_data_##inst;                                          \
 	static const struct ncp_sdio_config ncp_sdio_config_##inst = {                             \
 		.sdhc = DEVICE_DT_GET(DT_INST_PARENT(inst)),                                       \
-		.wake = GPIO_DT_SPEC_INST_GET_OR(inst, wake_gpios, {0}),                           \
+		.wake = NCP_WAKE_CONFIG_INST(inst),                                                \
 		.reset = GPIO_DT_SPEC_INST_GET_OR(inst, reset_gpios, {0}),                         \
 	};                                                                                         \
 	DEVICE_DT_INST_DEFINE(inst, ncp_sdio_init, NULL, &ncp_sdio_data_##inst,                   \

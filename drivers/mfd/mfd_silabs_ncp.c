@@ -68,7 +68,28 @@ int ncp_common_init(struct ncp_common *common, const struct device *dev,
 	return 0;
 }
 
-int ncp_bus_start(struct ncp_common *common, const sli_cpc_drv_ops_t *ops)
+#if defined(CONFIG_SILABS_CPC_SLEEPY_REMOTE)
+static sl_cpc_wake_out_mode_t ncp_wake_out_mode(const struct ncp_wake_config *wake)
+{
+	if (wake->gpio.port == NULL) {
+		return SL_CPC_WAKE_OUT_DISABLED;
+	}
+
+	return wake->confirm ? SL_CPC_WAKE_OUT_MODE_CONFIRM : SL_CPC_WAKE_OUT_MODE_DELAY;
+}
+#endif
+
+int ncp_wake_hold(const struct ncp_wake_config *wake)
+{
+	if (wake->gpio.port == NULL) {
+		return 0;
+	}
+
+	return gpio_pin_configure(wake->gpio.port, wake->gpio.pin, GPIO_OUTPUT_LOW);
+}
+
+int ncp_bus_start(struct ncp_common *common, const sli_cpc_drv_ops_t *ops,
+		  const struct ncp_wake_config *wake)
 {
 	const struct device *dev = common->dev;
 	sl_cpc_bus_t *bus = &common->cpc_bus;
@@ -79,6 +100,11 @@ int ncp_bus_start(struct ncp_common *common, const sli_cpc_drv_ops_t *ops)
 		.task_priority = osPriorityAboveNormal3,
 		.task_stack_ptr = common->cpc_stack,
 		.task_stack_len = K_KERNEL_STACK_SIZEOF(common->cpc_stack),
+#if defined(CONFIG_SILABS_CPC_SLEEPY_REMOTE)
+		.wake_out_mode = ncp_wake_out_mode(wake),
+		.wake_out_pin = wake->gpio,
+		.wake_out_delay_us = wake->delay_us,
+#endif
 	};
 	sl_status_t status;
 

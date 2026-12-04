@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include <zephyr/device.h>
+#include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/mfd/silabs_ncp.h>
 #include <zephyr/kernel.h>
 #include <zephyr/sys/util.h>
@@ -26,6 +27,25 @@
 #include "sli_cpc_frame_list.h"
 #include "sli_cpc_hdr.h"
 #include "sli_cpc_memory.h"
+
+/*
+ * Wake line of the co-processor, from the wake-gpios and wake-delay-us
+ * properties. The line is active low and driven by its physical level.
+ */
+struct ncp_wake_config {
+	struct gpio_dt_spec gpio;
+	/* Wait for the co-processor to confirm that it is awake */
+	bool confirm;
+	/* Otherwise, wait this delay before the first frame */
+	uint32_t delay_us;
+};
+
+#define NCP_WAKE_CONFIG_INST(inst)                                                                 \
+	{                                                                                          \
+		.gpio = GPIO_DT_SPEC_INST_GET_OR(inst, wake_gpios, {0}),                           \
+		.confirm = !DT_INST_NODE_HAS_PROP(inst, wake_delay_us),                            \
+		.delay_us = DT_INST_PROP_OR(inst, wake_delay_us, 0),                               \
+	}
 
 /*
  * Common part of the data of a transport. Must be the first member of the
@@ -67,10 +87,17 @@ int ncp_common_init(struct ncp_common *common, const struct device *dev,
 		    const struct device *bus_dev, k_work_handler_t handler);
 
 /*
- * Initialize and start the CPC bus with the given driver operations. Called by
- * the transports at the end of their device initialization.
+ * Assert the wake line, if any, so that the co-processor stays awake while the
+ * transport initializes. The CPC core takes the line over when the bus starts.
  */
-int ncp_bus_start(struct ncp_common *common, const sli_cpc_drv_ops_t *ops);
+int ncp_wake_hold(const struct ncp_wake_config *wake);
+
+/*
+ * Initialize and start the CPC bus with the given driver operations and wake
+ * line. Called by the transports at the end of their device initialization.
+ */
+int ncp_bus_start(struct ncp_common *common, const sli_cpc_drv_ops_t *ops,
+		  const struct ncp_wake_config *wake);
 
 /*
  * Take every RX frame the pool can give, so that the transport receives ahead

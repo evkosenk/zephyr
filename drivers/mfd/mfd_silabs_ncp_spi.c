@@ -67,7 +67,7 @@ enum ncp_spi_state {
 struct ncp_spi_config {
 	struct spi_dt_spec spi;
 	struct gpio_dt_spec irq;
-	struct gpio_dt_spec wake;
+	struct ncp_wake_config wake;
 	struct gpio_dt_spec reset;
 };
 
@@ -644,12 +644,9 @@ static int ncp_spi_init(const struct device *dev)
 		(void)k_sleep(K_MSEC(100));
 	}
 
-	if (cfg->wake.port != NULL) {
-		/* Keep the co-processor awake for now */
-		ret = gpio_pin_configure_dt(&cfg->wake, GPIO_OUTPUT_ACTIVE);
-		if (ret < 0) {
-			return ret;
-		}
+	ret = ncp_wake_hold(&cfg->wake);
+	if (ret < 0) {
+		return ret;
 	}
 
 	ret = gpio_pin_configure_dt(&cfg->irq, GPIO_INPUT);
@@ -662,7 +659,7 @@ static int ncp_spi_init(const struct device *dev)
 		return ret;
 	}
 
-	return ncp_bus_start(&data->common, &ncp_spi_drv_ops);
+	return ncp_bus_start(&data->common, &ncp_spi_drv_ops, &cfg->wake);
 }
 
 #define NCP_SPI_DEFINE(inst)                                                                       \
@@ -671,7 +668,7 @@ static int ncp_spi_init(const struct device *dev)
 		.spi = SPI_DT_SPEC_INST_GET(inst, SPI_OP_MODE_CONTROLLER | SPI_WORD_SET(8) |     \
 					    SPI_TRANSFER_MSB),                                 \
 		.irq = GPIO_DT_SPEC_INST_GET(inst, irq_gpios),                                     \
-		.wake = GPIO_DT_SPEC_INST_GET_OR(inst, wake_gpios, {0}),                           \
+		.wake = NCP_WAKE_CONFIG_INST(inst),                                                \
 		.reset = GPIO_DT_SPEC_INST_GET_OR(inst, reset_gpios, {0}),                         \
 	};                                                                                         \
 	DEVICE_DT_INST_DEFINE(inst, ncp_spi_init, NULL, &ncp_spi_data_##inst,                     \
