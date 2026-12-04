@@ -47,6 +47,10 @@ LOG_MODULE_REGISTER(mfd_silabs_ncp_uart, CONFIG_MFD_LOG_LEVEL);
 	(NCP_UART_HDR_BLOCK_SIZE + SL_CPC_EP_MAX_PAYLOAD_SIZE + NCP_UART_CRC_SIZE)
 #define NCP_UART_RETRY_DELAY    K_MSEC(10)
 
+/* The UART hands over up to a full buffer at once, the ring buffer must take it */
+BUILD_ASSERT(CONFIG_MFD_SILABS_NCP_UART_RX_RING_BUF_SIZE >= CONFIG_MFD_SILABS_NCP_UART_RX_BUF_SIZE,
+	     "MFD_SILABS_NCP_UART_RX_RING_BUF_SIZE is smaller than a UART reception buffer");
+
 /* Events raised by the UART callback, handled by the work queue */
 enum ncp_uart_event {
 	NCP_UART_EVENT_TX_DONE,
@@ -75,7 +79,7 @@ struct ncp_uart_config {
 };
 
 struct ncp_uart_data {
-	struct mfd_silabs_ncp_transport xport;
+	struct ncp_common common;
 	atomic_t events;
 	/* Bit i is set while rx_bufs[i] is owned by the UART */
 	atomic_t rx_bufs_used;
@@ -98,7 +102,7 @@ struct ncp_uart_data {
 
 static inline struct ncp_uart_data *ncp_uart_data_from_bus(sl_cpc_bus_t *bus)
 {
-	return CONTAINER_OF(bus, struct ncp_uart_data, xport.common.cpc_bus);
+	return CONTAINER_OF(bus, struct ncp_uart_data, common.cpc_bus);
 }
 
 static void ncp_uart_callback(const struct device *uart, struct uart_event *evt, void *user_data)
@@ -106,42 +110,53 @@ static void ncp_uart_callback(const struct device *uart, struct uart_event *evt,
 	const struct device *dev = user_data;
 	const struct ncp_uart_config *cfg = dev->config;
 	struct ncp_uart_data *data = dev->data;
+	int ret;
 
 	switch (evt->type) {
 	case UART_TX_DONE:
 		atomic_set_bit(&data->events, NCP_UART_EVENT_TX_DONE);
-		mfd_silabs_ncp_wakeup(&data->xport);
+		(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work, K_NO_WAIT);
 		break;
 	case UART_TX_ABORTED:
 		atomic_set_bit(&data->events, NCP_UART_EVENT_TX_ABORTED);
-		mfd_silabs_ncp_wakeup(&data->xport);
+		(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work, K_NO_WAIT);
 		break;
 	case UART_RX_BUF_REQUEST:
-		for (int i = 0; i < ARRAY_SIZE(cfg->rx_bufs); i++) {
+		for (size_t i = 0; i < ARRAY_SIZE(cfg->rx_bufs); i++) {
 			if (!atomic_test_and_set_bit(&data->rx_bufs_used, i)) {
-				uart_rx_buf_rsp(uart, cfg->rx_bufs[i], cfg->rx_buf_size);
+				ret = uart_rx_buf_rsp(uart, cfg->rx_bufs[i], cfg->rx_buf_size);
+				if (ret < 0) {
+					LOG_WRN("%s: cannot provide a RX buffer: %d", dev->name,
+						ret);
+					atomic_clear_bit(&data->rx_bufs_used, i);
+				}
 				return;
 			}
 		}
 		LOG_WRN("%s: no free RX buffer", dev->name);
 		break;
 	case UART_RX_BUF_RELEASED:
-		for (int i = 0; i < ARRAY_SIZE(cfg->rx_bufs); i++) {
+		for (size_t i = 0; i < ARRAY_SIZE(cfg->rx_bufs); i++) {
 			if (evt->data.rx_buf.buf == cfg->rx_bufs[i]) {
 				atomic_clear_bit(&data->rx_bufs_used, i);
 			}
 		}
 		break;
 	case UART_RX_RDY:
+		/* The ring buffer is full when the co-processor sent more than
+		 * MFD_SILABS_NCP_UART_RX_RING_BUF_SIZE allows before the work queue
+		 * ran. The bytes are lost, the work queue reports it and the CPC
+		 * core recovers by retransmission.
+		 */
 		if (ring_buf_put(&data->rx_rb, &evt->data.rx.buf[evt->data.rx.offset],
 				 evt->data.rx.len) < evt->data.rx.len) {
 			atomic_set_bit(&data->events, NCP_UART_EVENT_RX_OVERRUN);
 		}
-		mfd_silabs_ncp_wakeup(&data->xport);
+		(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work, K_NO_WAIT);
 		break;
 	case UART_RX_DISABLED:
 		atomic_set_bit(&data->events, NCP_UART_EVENT_RX_DISABLED);
-		mfd_silabs_ncp_wakeup(&data->xport);
+		(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work, K_NO_WAIT);
 		break;
 	case UART_RX_STOPPED:
 		LOG_WRN("%s: reception error: %d", dev->name, evt->data.rx_stop.reason);
@@ -159,12 +174,14 @@ static int ncp_uart_rx_enable(const struct device *dev)
 
 	atomic_set(&data->rx_bufs_used, BIT(0));
 	/* FIXME: the UART driver must not report the received data from the
-	 * system work queue: bt_enable() with a callback blocks it until the
-	 * HCI reply comes, so the reply would never be reported. Most drivers
-	 * implement the RX timeout with a work item on the system work queue,
-	 * and report from the interrupt when the timeout is 0. This is a hack:
-	 * the API does not define the meaning of 0, it works with the Series 2
-	 * and STM32 UARTs, but there is no guarantee.
+	 * system work queue: bt_enable() with a callback runs the Bluetooth
+	 * host initialization, synchronous HCI commands included, on that work
+	 * queue, so a reply that needs it to be reported never comes (see
+	 * https://github.com/zephyrproject-rtos/zephyr/issues/116316). Most
+	 * drivers implement the RX timeout with a work item on the system work
+	 * queue, and report from the interrupt when the timeout is 0. This is
+	 * a hack: the API does not define the meaning of 0, it works with the
+	 * Series 2 and STM32 UARTs, but there is no guarantee.
 	 */
 	ret = uart_rx_enable(cfg->uart, cfg->rx_bufs[0], cfg->rx_buf_size, 0);
 	if (ret < 0) {
@@ -181,7 +198,7 @@ static int ncp_uart_rx_enable(const struct device *dev)
 static void ncp_uart_rx_reset(struct ncp_uart_data *data)
 {
 	if (data->rx_frame) {
-		mfd_silabs_ncp_drop_rx_frame(data->rx_frame);
+		ncp_drop_rx_frame(data->rx_frame);
 		data->rx_frame = NULL;
 	}
 	data->rx_state = NCP_UART_RX_HEADER;
@@ -193,11 +210,11 @@ static void ncp_uart_rx_deliver(struct ncp_uart_data *data)
 	unsigned int key;
 
 	key = irq_lock();
-	sli_cpc_frame_list_push_back(&data->xport.rx_pending, data->rx_frame);
+	sli_cpc_frame_list_push_back(&data->common.rx_pending, data->rx_frame);
 	irq_unlock(key);
 	data->rx_frame = NULL;
 	data->rx_state = NCP_UART_RX_HEADER;
-	sli_cpc_bus_notify_rx_data_from_drv(&data->xport.common.cpc_bus);
+	sli_cpc_bus_notify_rx_data_from_drv(&data->common.cpc_bus);
 }
 
 /* Look for a header block at the head of the ring buffer. Returns true when
@@ -211,13 +228,13 @@ static bool ncp_uart_rx_header(const struct device *dev)
 	sli_cpc_hdr_t *hdr;
 	uint16_t payload_len;
 	unsigned int key;
-	int status;
+	sl_status_t status;
 
 	if (ring_buf_peek(&data->rx_rb, blk, sizeof(blk)) < sizeof(blk)) {
 		return false;
 	}
 	if (blk[0] != NCP_UART_PREAMBLE ||
-	    sli_cpc_get_crc_sw(&blk[1], SLI_CPC_HEADER_SIZE) !=
+	    sli_cpc_crc(&blk[1], SLI_CPC_HEADER_SIZE) !=
 		    sys_get_le16(&blk[1 + SLI_CPC_HEADER_SIZE])) {
 		/* Not the start of a frame, slide by one byte */
 		ring_buf_get(&data->rx_rb, blk, 1);
@@ -225,7 +242,7 @@ static bool ncp_uart_rx_header(const struct device *dev)
 	}
 
 	key = irq_lock();
-	frame = sli_cpc_frame_list_pop(&data->xport.rx_free);
+	frame = sli_cpc_frame_list_pop(&data->common.rx_free);
 	irq_unlock(key);
 	if (!frame) {
 		/* Wait for the core to release a frame */
@@ -234,22 +251,22 @@ static bool ncp_uart_rx_header(const struct device *dev)
 	ring_buf_get(&data->rx_rb, blk, sizeof(blk));
 	LOG_HEXDUMP_DBG(blk, sizeof(blk), "rx header");
 
-	hdr = sli_cpc_frame_get_header(frame);
+	hdr = &frame->hdr;
 	memcpy(hdr, &blk[1], SLI_CPC_HEADER_SIZE);
 	if (!sli_cpc_header_is_size_valid(hdr)) {
 		LOG_ERR("%s: invalid payload size", dev->name);
 		key = irq_lock();
-		sli_cpc_frame_list_push_back(&data->xport.rx_free, frame);
+		sli_cpc_frame_list_push_back(&data->common.rx_free, frame);
 		irq_unlock(key);
 		return true;
 	}
 	payload_len = sli_cpc_header_get_payload_size(hdr);
 
 	/* Bind the endpoint and allocate the payload chain */
-	status = sli_cpc_alloc_rx_payload(&data->xport.common.cpc_bus, frame);
+	status = sli_cpc_alloc_rx_payload(&data->common.cpc_bus, frame);
 	if (status) {
 		LOG_WRN("%s: cannot allocate RX payload: %d", dev->name, status);
-		mfd_silabs_ncp_drop_rx_frame(frame);
+		ncp_drop_rx_frame(frame);
 		if (payload_len > 0) {
 			data->rx_len = payload_len + NCP_UART_CRC_SIZE;
 			data->rx_pos = 0;
@@ -260,6 +277,8 @@ static bool ncp_uart_rx_header(const struct device *dev)
 
 	data->rx_frame = frame;
 	if (payload_len == 0) {
+		/* Nothing to check, the header CRC was */
+		frame->payload_csum_is_valid = true;
 		ncp_uart_rx_deliver(data);
 		return true;
 	}
@@ -311,17 +330,17 @@ static bool ncp_uart_rx_crc(const struct device *dev)
 {
 	struct ncp_uart_data *data = dev->data;
 	sl_cpc_frame_t *frame = data->rx_frame;
-	uint8_t crc_le[NCP_UART_CRC_SIZE];
+	uint16_t crc;
 
-	if (ring_buf_size_get(&data->rx_rb) < sizeof(crc_le)) {
+	if (ring_buf_size_get(&data->rx_rb) < sizeof(frame->payload_csum_le)) {
 		return false;
 	}
-	ring_buf_get(&data->rx_rb, crc_le, sizeof(crc_le));
-	frame->payload_csum = sys_get_le16(crc_le);
-	frame->payload_csum_is_valid = frame->payload_csum == data->rx_crc;
+	(void)ring_buf_get(&data->rx_rb, frame->payload_csum_le, sizeof(frame->payload_csum_le));
+	crc = sys_get_le16(frame->payload_csum_le);
+	frame->payload_csum_is_valid = crc == data->rx_crc;
 	if (!frame->payload_csum_is_valid) {
-		LOG_WRN("%s: payload CRC mismatch: 0x%04x, expected 0x%04x", dev->name,
-			frame->payload_csum, data->rx_crc);
+		LOG_WRN("%s: payload CRC mismatch: 0x%04x, expected 0x%04x", dev->name, crc,
+			data->rx_crc);
 	}
 	ncp_uart_rx_deliver(data);
 
@@ -384,16 +403,16 @@ static void ncp_uart_tx_complete(const struct device *dev)
 	if (aborted) {
 		LOG_WRN("%s: transmission aborted, retrying", dev->name);
 		key = irq_lock();
-		sli_cpc_frame_list_push_front(&data->xport.tx_queue, data->tx_frame);
+		sli_cpc_frame_list_push_front(&data->common.tx_queue, data->tx_frame);
 		irq_unlock(key);
 		data->tx_frame = NULL;
 		return;
 	}
 	key = irq_lock();
-	sli_cpc_frame_list_push_back(&data->xport.tx_done, data->tx_frame);
+	sli_cpc_frame_list_push_back(&data->common.tx_done, data->tx_frame);
 	irq_unlock(key);
 	data->tx_frame = NULL;
-	sli_cpc_bus_notify_tx_data_by_drv(&data->xport.common.cpc_bus, &data->xport.tx_done);
+	sli_cpc_bus_notify_tx_data_by_drv(&data->common.cpc_bus, &data->common.tx_done);
 }
 
 /* Put the next frame on the wire, if none is in flight */
@@ -414,26 +433,26 @@ static void ncp_uart_tx(const struct device *dev)
 		return;
 	}
 	key = irq_lock();
-	frame = sli_cpc_frame_list_pop(&data->xport.tx_queue);
+	frame = sli_cpc_frame_list_pop(&data->common.tx_queue);
 	irq_unlock(key);
 	if (!frame) {
 		return;
 	}
 
-	hdr = sli_cpc_frame_get_header(frame);
+	hdr = &frame->hdr;
 	buf[0] = NCP_UART_PREAMBLE;
 	memcpy(&buf[1], hdr, SLI_CPC_HEADER_SIZE);
-	crc = sli_cpc_get_crc_sw(&buf[1], SLI_CPC_HEADER_SIZE);
+	crc = sli_cpc_crc(&buf[1], SLI_CPC_HEADER_SIZE);
 	sys_put_le16(crc, &buf[1 + SLI_CPC_HEADER_SIZE]);
 
 	payload_len = sli_cpc_header_get_payload_size(hdr);
 	if (payload_len > 0) {
-		mfd_silabs_ncp_copy_from_chain(&buf[len], frame->payload, payload_len);
-		crc = sli_cpc_get_crc_sw(&buf[len], payload_len);
+		ncp_copy_from_chain(&buf[len], frame->payload, payload_len);
+		crc = sli_cpc_crc(&buf[len], payload_len);
 		len += payload_len;
 		sys_put_le16(crc, &buf[len]);
 		len += NCP_UART_CRC_SIZE;
-		frame->payload_csum = crc;
+		sys_put_le16(crc, frame->payload_csum_le);
 		frame->payload_csum_is_valid = true;
 	}
 
@@ -445,32 +464,37 @@ static void ncp_uart_tx(const struct device *dev)
 		LOG_ERR("%s: transmission failed: %d", dev->name, ret);
 		data->tx_frame = NULL;
 		key = irq_lock();
-		sli_cpc_frame_list_push_front(&data->xport.tx_queue, frame);
+		sli_cpc_frame_list_push_front(&data->common.tx_queue, frame);
 		irq_unlock(key);
-		mfd_silabs_ncp_reschedule(&data->xport, NCP_UART_RETRY_DELAY);
+		(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work,
+						  NCP_UART_RETRY_DELAY);
 	}
 }
 
 static void ncp_uart_work_handler(struct k_work *work)
 {
 	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
-	struct ncp_uart_data *data = CONTAINER_OF(dwork, struct ncp_uart_data, xport.work);
-	const struct device *dev = data->xport.dev;
+	struct ncp_uart_data *data = CONTAINER_OF(dwork, struct ncp_uart_data, common.work);
+	const struct device *dev = data->common.dev;
 
 	if (atomic_test_and_clear_bit(&data->events, NCP_UART_EVENT_RX_DISABLED)) {
 		data->rx_enabled = false;
-		if (data->xport.running) {
+		if (data->common.running) {
 			LOG_WRN("%s: reception stopped, restarting", dev->name);
 			if (ncp_uart_rx_enable(dev) < 0) {
-				mfd_silabs_ncp_reschedule(&data->xport, NCP_UART_RETRY_DELAY);
+				atomic_set_bit(&data->events, NCP_UART_EVENT_RX_DISABLED);
+				(void)k_work_reschedule_for_queue(&data->common.wq,
+								  &data->common.work,
+								  NCP_UART_RETRY_DELAY);
 			}
 		}
 	}
-	if (!data->xport.running) {
+	if (!data->common.running) {
 		return;
 	}
 	if (atomic_test_and_clear_bit(&data->events, NCP_UART_EVENT_RX_OVERRUN)) {
-		LOG_WRN("%s: RX ring buffer overrun", dev->name);
+		LOG_WRN("%s: RX ring buffer overrun, consider a larger "
+			"MFD_SILABS_NCP_UART_RX_RING_BUF_SIZE", dev->name);
 		ncp_uart_rx_reset(data);
 	}
 
@@ -478,43 +502,6 @@ static void ncp_uart_work_handler(struct k_work *work)
 	while (ncp_uart_rx_step(dev)) {
 	}
 	ncp_uart_tx(dev);
-}
-
-/* Keep the pool of RX frames full. Called from the core when a RX frame is
- * released, and from the transport itself.
- */
-static void ncp_uart_refill_rx(const struct device *dev)
-{
-	struct ncp_uart_data *data = dev->data;
-	sl_cpc_frame_t *frame;
-	unsigned int key;
-	bool was_empty;
-
-	key = irq_lock();
-	was_empty = sli_cpc_frame_list_empty(&data->xport.rx_free);
-	irq_unlock(key);
-
-	while (true) {
-		key = irq_lock();
-		if (sli_cpc_frame_list_get_len(&data->xport.rx_free) >=
-		    CONFIG_MFD_SILABS_NCP_RX_QUEUE_SIZE) {
-			irq_unlock(key);
-			break;
-		}
-		irq_unlock(key);
-
-		frame = sli_cpc_frame_new(&data->xport.common.cpc_bus, true);
-		if (!frame) {
-			break;
-		}
-		key = irq_lock();
-		sli_cpc_frame_list_push_back(&data->xport.rx_free, frame);
-		irq_unlock(key);
-	}
-
-	if (was_empty) {
-		mfd_silabs_ncp_wakeup(&data->xport);
-	}
 }
 
 /*
@@ -531,16 +518,18 @@ static sl_status_t ncp_uart_drv_init(sl_cpc_bus_t *bus)
 static sl_status_t ncp_uart_drv_start_rx(sl_cpc_bus_t *bus)
 {
 	struct ncp_uart_data *data = ncp_uart_data_from_bus(bus);
-	const struct device *dev = data->xport.dev;
+	const struct device *dev = data->common.dev;
 
-	ncp_uart_refill_rx(dev);
+	ncp_refill_rx(&data->common);
 
-	if (!data->rx_enabled && ncp_uart_rx_enable(dev) < 0) {
-		return SL_STATUS_FAIL;
+	if (!data->rx_enabled) {
+		if (ncp_uart_rx_enable(dev) < 0) {
+			return SL_STATUS_FAIL;
+		}
 	}
-	data->xport.running = true;
+	data->common.running = true;
 	/* The co-processor may already have something to say */
-	mfd_silabs_ncp_wakeup(&data->xport);
+	(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work, K_NO_WAIT);
 
 	return SL_STATUS_OK;
 }
@@ -548,13 +537,14 @@ static sl_status_t ncp_uart_drv_start_rx(sl_cpc_bus_t *bus)
 static void ncp_uart_drv_deinit(sl_cpc_bus_t *bus)
 {
 	struct ncp_uart_data *data = ncp_uart_data_from_bus(bus);
-	const struct ncp_uart_config *cfg = data->xport.dev->config;
+	const struct ncp_uart_config *cfg = data->common.dev->config;
 
-	data->xport.running = false;
+	data->common.running = false;
 	uart_rx_disable(cfg->uart);
-	k_work_cancel_delayable_sync(&data->xport.work, &(struct k_work_sync){});
+	(void)k_work_cancel_delayable_sync(&data->common.work, &(struct k_work_sync){});
 	ncp_uart_rx_reset(data);
-	data->tx_frame = NULL;
+	/* Nothing has been queued yet when the start of the bus fails */
+	__ASSERT(data->tx_frame == NULL, "%s: frame in flight", data->common.dev->name);
 }
 
 static sl_status_t ncp_uart_drv_read(sl_cpc_bus_t *bus, sli_cpc_frame_list_t *frames)
@@ -563,27 +553,10 @@ static sl_status_t ncp_uart_drv_read(sl_cpc_bus_t *bus, sli_cpc_frame_list_t *fr
 	unsigned int key;
 
 	key = irq_lock();
-	sli_cpc_frame_list_extend(frames, &data->xport.rx_pending);
+	sli_cpc_frame_list_extend(frames, &data->common.rx_pending);
 	irq_unlock(key);
 
 	return sli_cpc_frame_list_empty(frames) ? SL_STATUS_EMPTY : SL_STATUS_OK;
-}
-
-static uint32_t ncp_uart_drv_get_available_write_frame_slots(sl_cpc_bus_t *bus)
-{
-	struct ncp_uart_data *data = ncp_uart_data_from_bus(bus);
-	uint32_t used;
-	unsigned int key;
-
-	key = irq_lock();
-	used = sli_cpc_frame_list_get_len(&data->xport.tx_queue);
-	irq_unlock(key);
-
-	if (used >= CONFIG_MFD_SILABS_NCP_TX_QUEUE_SIZE) {
-		return 0;
-	}
-
-	return CONFIG_MFD_SILABS_NCP_TX_QUEUE_SIZE - used;
 }
 
 static uint32_t ncp_uart_drv_write(sl_cpc_bus_t *bus, sli_cpc_frame_list_t *frames)
@@ -592,24 +565,24 @@ static uint32_t ncp_uart_drv_write(sl_cpc_bus_t *bus, sli_cpc_frame_list_t *fram
 	uint32_t count = sli_cpc_frame_list_get_len(frames);
 	unsigned int key;
 
-	if (ncp_uart_drv_get_available_write_frame_slots(bus) < count) {
-		LOG_ERR("%s: TX queue overflow", data->xport.dev->name);
+	if (ncp_write_slots(&data->common) < count) {
+		LOG_ERR("%s: TX queue overflow", data->common.dev->name);
 		return 0;
 	}
 
 	key = irq_lock();
-	sli_cpc_frame_list_extend(&data->xport.tx_queue, frames);
+	sli_cpc_frame_list_extend(&data->common.tx_queue, frames);
 	irq_unlock(key);
 
-	LOG_DBG("%s: %u frame(s) from the core", data->xport.dev->name, count);
-	mfd_silabs_ncp_wakeup(&data->xport);
+	LOG_DBG("%s: %u frame(s) from the core", data->common.dev->name, count);
+	(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work, K_NO_WAIT);
 
 	return count;
 }
 
 static void ncp_uart_drv_on_rx_frame_free(sl_cpc_bus_t *bus)
 {
-	ncp_uart_refill_rx(ncp_uart_data_from_bus(bus)->xport.dev);
+	ncp_refill_rx(&ncp_uart_data_from_bus(bus)->common);
 }
 
 static const sli_cpc_drv_ops_t ncp_uart_drv_ops = {
@@ -618,7 +591,7 @@ static const sli_cpc_drv_ops_t ncp_uart_drv_ops = {
 	.deinit = ncp_uart_drv_deinit,
 	.read = ncp_uart_drv_read,
 	.write = ncp_uart_drv_write,
-	.get_available_write_frame_slots = ncp_uart_drv_get_available_write_frame_slots,
+	.get_available_write_frame_slots = ncp_drv_write_slots,
 	.on_rx_frame_free = ncp_uart_drv_on_rx_frame_free,
 };
 
@@ -633,7 +606,7 @@ static int ncp_uart_init(const struct device *dev)
 		return -ENODEV;
 	}
 
-	ret = mfd_silabs_ncp_common_init(dev, &data->xport, ncp_uart_work_handler);
+	ret = ncp_common_init(&data->common, dev, ncp_uart_work_handler);
 	if (ret < 0) {
 		return ret;
 	}
@@ -669,13 +642,28 @@ static int ncp_uart_init(const struct device *dev)
 	}
 
 	if (cfg->reset.port) {
-		gpio_pin_set_dt(&cfg->reset, 1);
+		ret = gpio_pin_set_dt(&cfg->reset, 1);
+		if (ret < 0) {
+			goto err_rx;
+		}
 		k_sleep(K_MSEC(10));
-		gpio_pin_set_dt(&cfg->reset, 0);
+		ret = gpio_pin_set_dt(&cfg->reset, 0);
+		if (ret < 0) {
+			goto err_rx;
+		}
 		k_sleep(K_MSEC(100));
 	}
 
-	return mfd_silabs_ncp_bus_start(dev, &ncp_uart_drv_ops);
+	ret = ncp_bus_start(&data->common, &ncp_uart_drv_ops);
+	if (ret < 0) {
+		goto err_rx;
+	}
+
+	return 0;
+
+err_rx:
+	(void)uart_rx_disable(cfg->uart);
+	return ret;
 }
 
 /* The buffers handed to the UART must be usable by its DMA: nocache on the

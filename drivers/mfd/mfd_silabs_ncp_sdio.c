@@ -77,7 +77,7 @@ struct ncp_sdio_config {
 };
 
 struct ncp_sdio_data {
-	struct mfd_silabs_ncp_transport xport;
+	struct ncp_common common;
 	struct sli_cpc_drv_caps local_caps;
 	struct sli_cpc_drv_caps remote_caps;
 	struct sd_card card;
@@ -91,7 +91,7 @@ struct ncp_sdio_data {
 
 static inline struct ncp_sdio_data *ncp_sdio_data_from_bus(sl_cpc_bus_t *bus)
 {
-	return CONTAINER_OF(bus, struct ncp_sdio_data, xport.common.cpc_bus);
+	return CONTAINER_OF(bus, struct ncp_sdio_data, common.cpc_bus);
 }
 
 static void ncp_sdio_card_int(const struct device *sdhc, int reason, const void *user_data)
@@ -103,7 +103,7 @@ static void ncp_sdio_card_int(const struct device *sdhc, int reason, const void 
 
 	if (reason == SDHC_INT_SDIO) {
 		atomic_set(&data->card_int_pending, 1);
-		mfd_silabs_ncp_wakeup(&data->xport);
+		(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work, K_NO_WAIT);
 	}
 }
 
@@ -114,32 +114,13 @@ static int ncp_sdio_enable_card_int(const struct device *dev)
 	return sdhc_enable_interrupt(cfg->sdhc, ncp_sdio_card_int, SDHC_INT_SDIO, (void *)dev);
 }
 
-/* The co-processor does not answer the bus any more. An SDIO card gives no
- * sign of life before a new enumeration: stop the transport, hand the frames
- * it holds back to the core and stop the bus, which terminates the endpoints
- * and reports the error to their users.
- */
-static void ncp_sdio_dead(const struct device *dev, const char *what, int err)
-{
-	struct ncp_sdio_data *data = dev->data;
-	unsigned int key;
-
-	LOG_ERR("%s: %s failed: %d, giving the co-processor up", dev->name, what, err);
-	data->xport.running = false;
-	key = irq_lock();
-	sli_cpc_frame_list_extend(&data->xport.tx_done, &data->xport.tx_queue);
-	irq_unlock(key);
-	sli_cpc_bus_notify_tx_data_by_drv(&data->xport.common.cpc_bus, &data->xport.tx_done);
-	sl_cpc_bus_stop(&data->xport.common.cpc_bus);
-}
-
 /* Parse the bounce buffer of a CMD53 read and hand the frame to the core */
 static void ncp_sdio_rx_parse(const struct device *dev, size_t xfer_len)
 {
 	struct ncp_sdio_data *data = dev->data;
 	const struct ncp_sdio_hdr_block *hdr_block = (const void *)data->rx_buf;
 	sl_cpc_frame_t *frame;
-	int status;
+	sl_status_t status;
 	size_t offset = sizeof(*hdr_block);
 	uint16_t payload_len;
 	unsigned int key;
@@ -150,51 +131,49 @@ static void ncp_sdio_rx_parse(const struct device *dev, size_t xfer_len)
 	}
 
 	key = irq_lock();
-	frame = sli_cpc_frame_list_pop(&data->xport.rx_free);
+	frame = sli_cpc_frame_list_pop(&data->common.rx_free);
 	irq_unlock(key);
 	if (!frame) {
 		LOG_WRN("%s: no RX frame, dropping", dev->name);
 		return;
 	}
 
-	memcpy(sli_cpc_frame_get_header(frame), &data->rx_buf[offset], SLI_CPC_HEADER_SIZE);
+	(void)memcpy(&frame->hdr, &data->rx_buf[offset], SLI_CPC_HEADER_SIZE);
 	offset += SLI_CPC_HEADER_SIZE;
 
-	if (!sli_cpc_header_is_size_valid(sli_cpc_frame_get_header(frame))) {
+	if (!sli_cpc_header_is_size_valid(&frame->hdr)) {
 		LOG_ERR("%s: invalid payload size", dev->name);
 		goto drop;
 	}
-	payload_len = sli_cpc_header_get_payload_size(sli_cpc_frame_get_header(frame));
+	payload_len = sli_cpc_header_get_payload_size(&frame->hdr);
 	if (offset + ROUND_UP(payload_len, NCP_SDIO_ALIGN) > xfer_len) {
 		LOG_ERR("%s: payload exceeds the transfer length", dev->name);
 		goto drop;
 	}
-	/* The padding to the block size is not worth logging */
-	LOG_HEXDUMP_DBG(data->rx_buf, offset + payload_len, "rx");
 
 	/* Bind the endpoint and allocate the payload chain */
-	status = sli_cpc_alloc_rx_payload(&data->xport.common.cpc_bus, frame);
+	status = sli_cpc_alloc_rx_payload(&data->common.cpc_bus, frame);
 	if (status) {
 		LOG_WRN("%s: cannot allocate RX payload: %d", dev->name, status);
-		mfd_silabs_ncp_drop_rx_frame(frame);
+		ncp_drop_rx_frame(frame);
 		return;
 	}
 	if (payload_len > 0) {
-		mfd_silabs_ncp_copy_to_chain(frame->payload, &data->rx_buf[offset], payload_len);
+		ncp_copy_to_chain(frame->payload, &data->rx_buf[offset], payload_len);
 	}
 	/* The SDIO CRC covers the wire */
 	frame->payload_csum_is_valid = true;
 
 	key = irq_lock();
-	sli_cpc_frame_list_push_back(&data->xport.rx_pending, frame);
+	sli_cpc_frame_list_push_back(&data->common.rx_pending, frame);
 	irq_unlock(key);
-	sli_cpc_bus_notify_rx_data_from_drv(&data->xport.common.cpc_bus);
+	sli_cpc_bus_notify_rx_data_from_drv(&data->common.cpc_bus);
 
 	return;
 
 drop:
 	key = irq_lock();
-	sli_cpc_frame_list_push_back(&data->xport.rx_free, frame);
+	sli_cpc_frame_list_push_back(&data->common.rx_free, frame);
 	irq_unlock(key);
 }
 
@@ -212,7 +191,7 @@ static bool ncp_sdio_rx(const struct device *dev)
 	int ret;
 
 	key = irq_lock();
-	no_free = sli_cpc_frame_list_empty(&data->xport.rx_free);
+	no_free = sli_cpc_frame_list_empty(&data->common.rx_free);
 	irq_unlock(key);
 	if (no_free) {
 		/* Wait for the core to release a frame */
@@ -221,7 +200,7 @@ static bool ncp_sdio_rx(const struct device *dev)
 
 	ret = sdio_read_byte(&data->func1, NCP_SDIO_FN1_INT_ID, &int_id);
 	if (ret < 0) {
-		ncp_sdio_dead(dev, "INT_ID read", ret);
+		LOG_ERR("%s: INT_ID read failed: %d", dev->name, ret);
 		return false;
 	}
 	if (!(int_id & NCP_SDIO_INT_DATA_READY)) {
@@ -232,13 +211,13 @@ static bool ncp_sdio_rx(const struct device *dev)
 	}
 	ret = sdio_write_byte(&data->func1, NCP_SDIO_FN1_INT_ID, int_id);
 	if (ret < 0) {
-		ncp_sdio_dead(dev, "INT_ID write", ret);
+		LOG_ERR("%s: INT_ID write failed: %d", dev->name, ret);
 		return false;
 	}
 
 	ret = sdio_read_addr(&data->func1, NCP_SDIO_FN1_XFER_COUNT, len_le, sizeof(len_le));
 	if (ret < 0) {
-		ncp_sdio_dead(dev, "XFER_COUNT read", ret);
+		LOG_ERR("%s: XFER_COUNT read failed: %d", dev->name, ret);
 		return false;
 	}
 	xfer_len = sys_get_le32(len_le);
@@ -254,9 +233,10 @@ static bool ncp_sdio_rx(const struct device *dev)
 
 	ret = sdio_read_blocks_fifo(&data->func1, 0, data->rx_buf, xfer_len / NCP_SDIO_BLOCK_SIZE);
 	if (ret < 0) {
-		ncp_sdio_dead(dev, "CMD53 read", ret);
+		LOG_ERR("%s: CMD53 read failed: %d", dev->name, ret);
 		return false;
 	}
+	LOG_HEXDUMP_DBG(data->rx_buf, xfer_len, "rx");
 
 	ncp_sdio_rx_parse(dev, xfer_len);
 
@@ -276,7 +256,7 @@ static bool ncp_sdio_tx(const struct device *dev)
 	int ret;
 
 	key = irq_lock();
-	frame = sli_cpc_frame_list_pop(&data->xport.tx_queue);
+	frame = sli_cpc_frame_list_pop(&data->common.tx_queue);
 	irq_unlock(key);
 	if (!frame) {
 		return false;
@@ -284,32 +264,33 @@ static bool ncp_sdio_tx(const struct device *dev)
 
 	memset(hdr_block, 0, sizeof(*hdr_block));
 	hdr_block->frame_count = 1;
-	memcpy(&data->tx_buf[offset], sli_cpc_frame_get_header(frame), SLI_CPC_HEADER_SIZE);
+	(void)memcpy(&data->tx_buf[offset], &frame->hdr, SLI_CPC_HEADER_SIZE);
 	offset += SLI_CPC_HEADER_SIZE;
 
-	payload_len = sli_cpc_header_get_payload_size(sli_cpc_frame_get_header(frame));
+	payload_len = sli_cpc_header_get_payload_size(&frame->hdr);
 	if (payload_len > 0) {
-		mfd_silabs_ncp_copy_from_chain(&data->tx_buf[offset], frame->payload, payload_len);
+		ncp_copy_from_chain(&data->tx_buf[offset], frame->payload, payload_len);
 		offset += payload_len;
 	}
 	xfer_len = ROUND_UP(offset, NCP_SDIO_BLOCK_SIZE);
 	memset(&data->tx_buf[offset], 0, xfer_len - offset);
 
-	/* The padding to the block size is not worth logging */
-	LOG_HEXDUMP_DBG(data->tx_buf, offset, "tx");
+	LOG_HEXDUMP_DBG(data->tx_buf, xfer_len, "tx");
 	ret = sdio_write_blocks_fifo(&data->func1, 0, data->tx_buf, xfer_len / NCP_SDIO_BLOCK_SIZE);
 	if (ret < 0) {
+		LOG_ERR("%s: CMD53 write failed: %d", dev->name, ret);
 		key = irq_lock();
-		sli_cpc_frame_list_push_front(&data->xport.tx_queue, frame);
+		sli_cpc_frame_list_push_front(&data->common.tx_queue, frame);
 		irq_unlock(key);
-		ncp_sdio_dead(dev, "CMD53 write", ret);
+		(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work,
+						  NCP_SDIO_RETRY_DELAY);
 		return false;
 	}
 
 	key = irq_lock();
-	sli_cpc_frame_list_push_back(&data->xport.tx_done, frame);
+	sli_cpc_frame_list_push_back(&data->common.tx_done, frame);
 	irq_unlock(key);
-	sli_cpc_bus_notify_tx_data_by_drv(&data->xport.common.cpc_bus, &data->xport.tx_done);
+	sli_cpc_bus_notify_tx_data_by_drv(&data->common.cpc_bus, &data->common.tx_done);
 
 	return true;
 }
@@ -317,68 +298,43 @@ static bool ncp_sdio_tx(const struct device *dev)
 static void ncp_sdio_work_handler(struct k_work *work)
 {
 	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
-	struct ncp_sdio_data *data = CONTAINER_OF(dwork, struct ncp_sdio_data, xport.work);
-	const struct device *dev = data->xport.dev;
+	struct ncp_sdio_data *data = CONTAINER_OF(dwork, struct ncp_sdio_data, common.work);
+	const struct device *dev = data->common.dev;
+	bool sent;
+	int ret;
 
-	if (!data->xport.running) {
+	if (!data->common.running) {
 		return;
 	}
 
-	/* Service the card first, the secondary may be waiting for room */
-	if (data->polling || atomic_get(&data->card_int_pending)) {
-		if (ncp_sdio_rx(dev)) {
-			atomic_set(&data->card_int_pending, 0);
-			if (!data->polling) {
-				/* Re-arm: a still asserted line raises a new event */
-				ncp_sdio_enable_card_int(dev);
+	/* Alternate one reception and one transmission, so that a burst of
+	 * frames to send does not delay what the co-processor has to say.
+	 */
+	do {
+		/* The card first, the secondary may be waiting for room */
+		if (data->polling || atomic_get(&data->card_int_pending) != 0) {
+			if (ncp_sdio_rx(dev)) {
+				atomic_set(&data->card_int_pending, 0);
+				if (!data->polling) {
+					/* Re-arm: a still asserted line raises a new event */
+					ret = ncp_sdio_enable_card_int(dev);
+					if (ret < 0) {
+						LOG_ERR("%s: cannot re-arm the card interrupt: %d",
+							dev->name, ret);
+					}
+				}
+			} else {
+				(void)k_work_reschedule_for_queue(&data->common.wq,
+								  &data->common.work,
+								  NCP_SDIO_RETRY_DELAY);
 			}
-		} else if (data->xport.running) {
-			mfd_silabs_ncp_reschedule(&data->xport, NCP_SDIO_RETRY_DELAY);
 		}
-	}
+		sent = ncp_sdio_tx(dev);
+	} while (sent);
 
-	while (data->xport.running && ncp_sdio_tx(dev)) {
-	}
-
-	if (data->polling && data->xport.running) {
-		mfd_silabs_ncp_schedule(&data->xport, NCP_SDIO_POLL_INTERVAL);
-	}
-}
-
-/* Keep the pool of RX frames full. Called from the core when a RX frame is
- * released, and from the transport itself.
- */
-static void ncp_sdio_refill_rx(const struct device *dev)
-{
-	struct ncp_sdio_data *data = dev->data;
-	sl_cpc_frame_t *frame;
-	unsigned int key;
-	bool was_empty;
-
-	key = irq_lock();
-	was_empty = sli_cpc_frame_list_empty(&data->xport.rx_free);
-	irq_unlock(key);
-
-	while (true) {
-		key = irq_lock();
-		if (sli_cpc_frame_list_get_len(&data->xport.rx_free) >=
-		    CONFIG_MFD_SILABS_NCP_RX_QUEUE_SIZE) {
-			irq_unlock(key);
-			break;
-		}
-		irq_unlock(key);
-
-		frame = sli_cpc_frame_new(&data->xport.common.cpc_bus, true);
-		if (!frame) {
-			break;
-		}
-		key = irq_lock();
-		sli_cpc_frame_list_push_back(&data->xport.rx_free, frame);
-		irq_unlock(key);
-	}
-
-	if (was_empty) {
-		mfd_silabs_ncp_wakeup(&data->xport);
+	if (data->polling) {
+		(void)k_work_schedule_for_queue(&data->common.wq, &data->common.work,
+						NCP_SDIO_POLL_INTERVAL);
 	}
 }
 
@@ -394,9 +350,15 @@ static int ncp_sdio_card_init(const struct device *dev)
 	int ret;
 
 	if (cfg->reset.port) {
-		gpio_pin_set_dt(&cfg->reset, 1);
+		ret = gpio_pin_set_dt(&cfg->reset, 1);
+		if (ret < 0) {
+			return ret;
+		}
 		k_sleep(K_MSEC(10));
-		gpio_pin_set_dt(&cfg->reset, 0);
+		ret = gpio_pin_set_dt(&cfg->reset, 0);
+		if (ret < 0) {
+			return ret;
+		}
 		k_sleep(K_MSEC(100));
 	}
 
@@ -476,25 +438,27 @@ static sl_status_t ncp_sdio_drv_init(sl_cpc_bus_t *bus)
 static sl_status_t ncp_sdio_drv_start_rx(sl_cpc_bus_t *bus)
 {
 	struct ncp_sdio_data *data = ncp_sdio_data_from_bus(bus);
-	const struct device *dev = data->xport.dev;
+	const struct device *dev = data->common.dev;
 	int ret;
 
-	ncp_sdio_refill_rx(dev);
+	ncp_refill_rx(&data->common);
 
-	data->xport.running = true;
+	data->common.running = true;
 	ret = ncp_sdio_enable_card_int(dev);
 	if (ret == -ENOSYS) {
 		LOG_WRN("%s: no card interrupt, polling every %d ms", dev->name,
 			CONFIG_MFD_SILABS_NCP_SDIO_POLL_INTERVAL_MS);
 		data->polling = true;
-	} else if (ret < 0) {
+		ret = 0;
+	}
+	if (ret < 0) {
 		LOG_ERR("%s: cannot enable card interrupt: %d", dev->name, ret);
 		return SL_STATUS_FAIL;
 	}
 
 	/* The card may already have something to say */
 	atomic_set(&data->card_int_pending, 1);
-	mfd_silabs_ncp_wakeup(&data->xport);
+	(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work, K_NO_WAIT);
 
 	return SL_STATUS_OK;
 }
@@ -502,12 +466,13 @@ static sl_status_t ncp_sdio_drv_start_rx(sl_cpc_bus_t *bus)
 static void ncp_sdio_drv_deinit(sl_cpc_bus_t *bus)
 {
 	struct ncp_sdio_data *data = ncp_sdio_data_from_bus(bus);
-	const struct ncp_sdio_config *cfg = data->xport.dev->config;
+	const struct ncp_sdio_config *cfg = data->common.dev->config;
 
-	data->xport.running = false;
+	data->common.running = false;
 	if (!data->polling) {
 		sdhc_disable_interrupt(cfg->sdhc, SDHC_INT_SDIO);
 	}
+	(void)k_work_cancel_delayable_sync(&data->common.work, &(struct k_work_sync){});
 }
 
 static sl_status_t ncp_sdio_drv_read(sl_cpc_bus_t *bus, sli_cpc_frame_list_t *frames)
@@ -516,30 +481,10 @@ static sl_status_t ncp_sdio_drv_read(sl_cpc_bus_t *bus, sli_cpc_frame_list_t *fr
 	unsigned int key;
 
 	key = irq_lock();
-	sli_cpc_frame_list_extend(frames, &data->xport.rx_pending);
+	sli_cpc_frame_list_extend(frames, &data->common.rx_pending);
 	irq_unlock(key);
 
 	return sli_cpc_frame_list_empty(frames) ? SL_STATUS_EMPTY : SL_STATUS_OK;
-}
-
-static uint32_t ncp_sdio_drv_get_available_write_frame_slots(sl_cpc_bus_t *bus)
-{
-	struct ncp_sdio_data *data = ncp_sdio_data_from_bus(bus);
-	uint32_t used;
-	unsigned int key;
-
-	if (!data->xport.running) {
-		return 0;
-	}
-	key = irq_lock();
-	used = sli_cpc_frame_list_get_len(&data->xport.tx_queue);
-	irq_unlock(key);
-
-	if (used >= CONFIG_MFD_SILABS_NCP_TX_QUEUE_SIZE) {
-		return 0;
-	}
-
-	return CONFIG_MFD_SILABS_NCP_TX_QUEUE_SIZE - used;
 }
 
 static uint32_t ncp_sdio_drv_write(sl_cpc_bus_t *bus, sli_cpc_frame_list_t *frames)
@@ -548,23 +493,23 @@ static uint32_t ncp_sdio_drv_write(sl_cpc_bus_t *bus, sli_cpc_frame_list_t *fram
 	uint32_t count = sli_cpc_frame_list_get_len(frames);
 	unsigned int key;
 
-	if (ncp_sdio_drv_get_available_write_frame_slots(bus) < count) {
-		LOG_ERR("%s: TX queue overflow", data->xport.dev->name);
+	if (ncp_write_slots(&data->common) < count) {
+		LOG_ERR("%s: TX queue overflow", data->common.dev->name);
 		return 0;
 	}
 
 	key = irq_lock();
-	sli_cpc_frame_list_extend(&data->xport.tx_queue, frames);
+	sli_cpc_frame_list_extend(&data->common.tx_queue, frames);
 	irq_unlock(key);
 
-	mfd_silabs_ncp_wakeup(&data->xport);
+	(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work, K_NO_WAIT);
 
 	return count;
 }
 
 static void ncp_sdio_drv_on_rx_frame_free(sl_cpc_bus_t *bus)
 {
-	ncp_sdio_refill_rx(ncp_sdio_data_from_bus(bus)->xport.dev);
+	ncp_refill_rx(&ncp_sdio_data_from_bus(bus)->common);
 }
 
 static void ncp_sdio_drv_get_local_capabilities(sl_cpc_bus_t *bus, const void **caps_p,
@@ -596,7 +541,7 @@ static const sli_cpc_drv_ops_t ncp_sdio_drv_ops = {
 	.deinit = ncp_sdio_drv_deinit,
 	.read = ncp_sdio_drv_read,
 	.write = ncp_sdio_drv_write,
-	.get_available_write_frame_slots = ncp_sdio_drv_get_available_write_frame_slots,
+	.get_available_write_frame_slots = ncp_drv_write_slots,
 	.on_rx_frame_free = ncp_sdio_drv_on_rx_frame_free,
 	.get_local_capabilities = ncp_sdio_drv_get_local_capabilities,
 	.set_remote_capabilities = ncp_sdio_drv_set_remote_capabilities,
@@ -613,7 +558,7 @@ static int ncp_sdio_init(const struct device *dev)
 		return -ENODEV;
 	}
 
-	ret = mfd_silabs_ncp_common_init(dev, &data->xport, ncp_sdio_work_handler);
+	ret = ncp_common_init(&data->common, dev, ncp_sdio_work_handler);
 	if (ret < 0) {
 		return ret;
 	}
@@ -638,7 +583,7 @@ static int ncp_sdio_init(const struct device *dev)
 		return ret;
 	}
 
-	return mfd_silabs_ncp_bus_start(dev, &ncp_sdio_drv_ops);
+	return ncp_bus_start(&data->common, &ncp_sdio_drv_ops);
 }
 
 #define NCP_SDIO_DEFINE(inst)                                                                      \

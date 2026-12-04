@@ -23,16 +23,16 @@ LOG_MODULE_DECLARE(silabs_cpc, CONFIG_SILABS_CPC_LOG_LEVEL);
 #define SLI_CPC_LOG_ZEPHYR_INFO(...) LOG_INF(__VA_ARGS__)
 #define SLI_CPC_LOG_ZEPHYR_DBG(...)  LOG_DBG(__VA_ARGS__)
 
-#define __SLI_CPC_LOG(level, level_config, fmt, filename, line, ...)                               \
+#define SLI_CPC_LOG_ZEPHYR(level, level_config, fmt, filename, line, ...)                          \
 	SLI_CPC_LOG_ZEPHYR_##level("[" filename ":" STRINGIFY(line) "] " fmt, ##__VA_ARGS__)
 
 #define SLI_CPC_LOG_ERROR(fmt, ...)                                                                \
-	__SLI_CPC_LOG(ERR, ERROR, fmt, __FILE_NAME__, __LINE__, ##__VA_ARGS__)
+	SLI_CPC_LOG_ZEPHYR(ERR, ERROR, fmt, __FILE_NAME__, __LINE__, ##__VA_ARGS__)
 #define SLI_CPC_LOG_WARN(fmt, ...)                                                                 \
-	__SLI_CPC_LOG(WRN, WARN, fmt, __FILE_NAME__, __LINE__, ##__VA_ARGS__)
+	SLI_CPC_LOG_ZEPHYR(WRN, WARN, fmt, __FILE_NAME__, __LINE__, ##__VA_ARGS__)
 #define SLI_CPC_LOG_INFO(fmt, ...)                                                                 \
-	__SLI_CPC_LOG(INFO, INFO, fmt, __FILE_NAME__, __LINE__, ##__VA_ARGS__)
+	SLI_CPC_LOG_ZEPHYR(INFO, INFO, fmt, __FILE_NAME__, __LINE__, ##__VA_ARGS__)
 #define SLI_CPC_LOG_DEBUG(fmt, ...)                                                                \
-	__SLI_CPC_LOG(DBG, DEBUG, fmt, __FILE_NAME__, __LINE__, ##__VA_ARGS__)
+	SLI_CPC_LOG_ZEPHYR(DBG, DEBUG, fmt, __FILE_NAME__, __LINE__, ##__VA_ARGS__)
 
 #endif /* SLI_CPC_LOG_H */

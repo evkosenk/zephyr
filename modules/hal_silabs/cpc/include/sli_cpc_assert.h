@@ -14,7 +14,7 @@
 #include <zephyr/sys/__assert.h>
 
 #define SLI_CPC_ASSERT(condition)                                                                  \
-	__ASSERT_EVAL((void)(condition), bool __cpc_assert_ok = (condition), __cpc_assert_ok,      \
+	__ASSERT_EVAL((void)(condition), bool cpc_assert_ok = (condition), cpc_assert_ok,      \
 		      "CPC: " #condition)
 
 #endif /* SLI_CPC_ASSERT_H */

@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Silicon Laboratories Inc.
  * SPDX-License-Identifier: Apache-2.0
  *
- * Log module of the CPC core, see include/sl_log_helper.h.
+ * Log module of the CPC core, see include/sli_cpc_log.h.
  */
 
 #include <zephyr/logging/log.h>

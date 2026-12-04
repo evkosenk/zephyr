@@ -73,7 +73,7 @@ struct ncp_spi_config {
 };
 
 struct ncp_spi_data {
-	struct mfd_silabs_ncp_transport xport;
+	struct ncp_common common;
 	struct sli_cpc_drv_caps local_caps;
 	/* SPI configuration in use. Drivers identify a configuration by its
 	 * address, so clamping the frequency means switching to another copy.
@@ -87,7 +87,6 @@ struct ncp_spi_data {
 	int xfer_result;
 	/* Start of the wait for the co-processor, for the watchdog */
 	int64_t irq_wait_start;
-	uint32_t tx_inflight;
 	/* Current transaction */
 	sl_cpc_frame_t *tx;
 	sl_cpc_frame_t *rx;
@@ -96,6 +95,7 @@ struct ncp_spi_data {
 	bool rx_valid;
 	bool rx_dropped;
 	uint16_t rx_csum_le;
+	uint16_t tx_csum_le;
 	uint8_t tx_hdr[NCP_SPI_HDR_SIZE];
 	uint8_t rx_hdr[NCP_SPI_HDR_SIZE];
 	struct spi_buf tx_bufs[NCP_SPI_MAX_BUFS + 2];
@@ -106,7 +106,7 @@ struct ncp_spi_data {
 
 static inline struct ncp_spi_data *ncp_spi_data_from_bus(sl_cpc_bus_t *bus)
 {
-	return CONTAINER_OF(bus, struct ncp_spi_data, xport.common.cpc_bus);
+	return CONTAINER_OF(bus, struct ncp_spi_data, common.cpc_bus);
 }
 
 static void ncp_spi_irq_handler(const struct device *port, struct gpio_callback *cb,
@@ -117,7 +117,7 @@ static void ncp_spi_irq_handler(const struct device *port, struct gpio_callback 
 	ARG_UNUSED(port);
 	ARG_UNUSED(pins);
 
-	mfd_silabs_ncp_wakeup(&data->xport);
+	(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work, K_NO_WAIT);
 }
 
 static void ncp_spi_xfer_cb(const struct device *spi, int result, void *user_data)
@@ -129,7 +129,7 @@ static void ncp_spi_xfer_cb(const struct device *spi, int result, void *user_dat
 
 	data->xfer_result = result;
 	atomic_set(&data->xfer_done, 1);
-	mfd_silabs_ncp_wakeup(&data->xport);
+	(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work, K_NO_WAIT);
 }
 
 static int ncp_spi_xfer_start(const struct device *dev)
@@ -189,20 +189,23 @@ static bool ncp_spi_transaction_needed(const struct device *dev)
 	bool needed;
 	unsigned int key;
 
-	if (!data->xport.running) {
+	if (!data->common.running) {
 		return false;
 	}
 
 	key = irq_lock();
-	needed = !sli_cpc_frame_list_empty(&data->xport.rx_free) &&
-		 (!sli_cpc_frame_list_empty(&data->xport.tx_queue) ||
+	needed = !sli_cpc_frame_list_empty(&data->common.rx_free) &&
+		 (!sli_cpc_frame_list_empty(&data->common.tx_queue) ||
 		  gpio_pin_get_dt(&cfg->irq) > 0);
 	irq_unlock(key);
 
 	return needed;
 }
 
-/* Return the frames of the current transaction to their queues */
+/* Give up the current transaction: the frame to send goes back to the queue
+ * for a retry, the RX frame is dropped (its endpoint is bound once the header
+ * is parsed) or recycled.
+ */
 static void ncp_spi_abort(const struct device *dev)
 {
 	struct ncp_spi_data *data = dev->data;
@@ -210,18 +213,21 @@ static void ncp_spi_abort(const struct device *dev)
 
 	key = irq_lock();
 	if (data->tx) {
-		data->tx_inflight--;
-		sli_cpc_frame_list_push_front(&data->xport.tx_queue, data->tx);
+		sli_cpc_frame_list_push_front(&data->common.tx_queue, data->tx);
 	}
-	if (data->rx) {
-		sli_cpc_frame_list_push_back(&data->xport.rx_free, data->rx);
+	if (data->rx != NULL && !data->rx_valid) {
+		sli_cpc_frame_list_push_back(&data->common.rx_free, data->rx);
 	}
 	irq_unlock(key);
+	if (data->rx != NULL && data->rx_valid) {
+		ncp_drop_rx_frame(data->rx);
+	}
 
 	data->tx = NULL;
 	data->rx = NULL;
 	data->state = NCP_SPI_IDLE;
-	mfd_silabs_ncp_reschedule(&data->xport, NCP_SPI_RETRY_DELAY);
+	(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work,
+					  NCP_SPI_RETRY_DELAY);
 }
 
 /* IDLE -> HEADER */
@@ -233,11 +239,8 @@ static void ncp_spi_start_header(const struct device *dev)
 	int ret;
 
 	key = irq_lock();
-	data->tx = sli_cpc_frame_list_pop(&data->xport.tx_queue);
-	data->rx = sli_cpc_frame_list_pop(&data->xport.rx_free);
-	if (data->tx) {
-		data->tx_inflight++;
-	}
+	data->tx = sli_cpc_frame_list_pop(&data->common.tx_queue);
+	data->rx = sli_cpc_frame_list_pop(&data->common.rx_free);
 	irq_unlock(key);
 
 	data->tx_len = 0;
@@ -246,9 +249,9 @@ static void ncp_spi_start_header(const struct device *dev)
 	data->rx_dropped = false;
 
 	if (data->tx) {
-		data->tx_len = sli_cpc_header_get_payload_size(sli_cpc_frame_get_header(data->tx));
-		memcpy(data->tx_hdr, sli_cpc_frame_get_header(data->tx), SLI_CPC_HEADER_SIZE);
-		crc = sli_cpc_get_crc_sw(data->tx_hdr, SLI_CPC_HEADER_SIZE);
+		data->tx_len = sli_cpc_header_get_payload_size(&data->tx->hdr);
+		(void)memcpy(data->tx_hdr, &data->tx->hdr, SLI_CPC_HEADER_SIZE);
+		crc = sli_cpc_crc(data->tx_hdr, SLI_CPC_HEADER_SIZE);
 		sys_put_le16(crc, &data->tx_hdr[SLI_CPC_HEADER_SIZE]);
 	} else {
 		memset(data->tx_hdr, 0, sizeof(data->tx_hdr));
@@ -274,7 +277,7 @@ static void ncp_spi_header_done(const struct device *dev)
 {
 	struct ncp_spi_data *data = dev->data;
 	sl_cpc_frame_t *rx = data->rx;
-	int status;
+	sl_status_t status;
 	uint16_t crc;
 
 	data->state = NCP_SPI_WAIT_IRQ;
@@ -284,23 +287,23 @@ static void ncp_spi_header_done(const struct device *dev)
 		return;
 	}
 
-	crc = sli_cpc_get_crc_sw(data->rx_hdr, SLI_CPC_HEADER_SIZE);
+	crc = sli_cpc_crc(data->rx_hdr, SLI_CPC_HEADER_SIZE);
 	if (crc != sys_get_le16(&data->rx_hdr[SLI_CPC_HEADER_SIZE])) {
 		LOG_WRN("%s: invalid header checksum", dev->name);
 		return;
 	}
 
-	memcpy(sli_cpc_frame_get_header(rx), data->rx_hdr, SLI_CPC_HEADER_SIZE);
-	if (!sli_cpc_header_is_size_valid(sli_cpc_frame_get_header(rx))) {
+	(void)memcpy(&rx->hdr, data->rx_hdr, SLI_CPC_HEADER_SIZE);
+	if (!sli_cpc_header_is_size_valid(&rx->hdr)) {
 		LOG_WRN("%s: invalid payload size", dev->name);
 		return;
 	}
 
 	data->rx_valid = true;
-	data->rx_len = sli_cpc_header_get_payload_size(sli_cpc_frame_get_header(rx));
+	data->rx_len = sli_cpc_header_get_payload_size(&rx->hdr);
 
 	/* Bind the endpoint and allocate the payload chain */
-	status = sli_cpc_alloc_rx_payload(&data->xport.common.cpc_bus, rx);
+	status = sli_cpc_alloc_rx_payload(&data->common.cpc_bus, rx);
 	if (status) {
 		LOG_WRN("%s: cannot allocate RX payload: %d", dev->name, status);
 		data->rx_dropped = true;
@@ -333,7 +336,8 @@ static void ncp_spi_start_payload(const struct device *dev)
 			ncp_spi_abort(dev);
 			return;
 		}
-		data->tx_bufs[count].buf = &data->tx->payload_csum;
+		(void)memcpy(&data->tx_csum_le, data->tx->payload_csum_le, NCP_SPI_CSUM_SIZE);
+		data->tx_bufs[count].buf = &data->tx_csum_le;
 		data->tx_bufs[count].len = NCP_SPI_CSUM_SIZE;
 		count++;
 	}
@@ -376,7 +380,7 @@ static void ncp_spi_start_payload(const struct device *dev)
 static void ncp_spi_payload_done(const struct device *dev)
 {
 	struct ncp_spi_data *data = dev->data;
-	sl_cpc_bus_t *bus = &data->xport.common.cpc_bus;
+	sl_cpc_bus_t *bus = &data->common.cpc_bus;
 	sl_cpc_frame_t *tx = data->tx;
 	sl_cpc_frame_t *rx = data->rx;
 	unsigned int key;
@@ -387,40 +391,39 @@ static void ncp_spi_payload_done(const struct device *dev)
 
 	if (data->rx_valid && !data->rx_dropped) {
 		if (data->rx_len) {
-			rx->payload_csum = sys_le16_to_cpu(data->rx_csum_le);
+			(void)memcpy(rx->payload_csum_le, &data->rx_csum_le, NCP_SPI_CSUM_SIZE);
 			rx->payload_csum_is_valid =
-				sli_cpc_get_csum_payload(rx->payload) == rx->payload_csum;
+				sli_cpc_crc_buf(rx->payload) == sys_le16_to_cpu(data->rx_csum_le);
 		} else {
 			rx->payload_csum_is_valid = true;
 		}
 		key = irq_lock();
-		sli_cpc_frame_list_push_back(&data->xport.rx_pending, rx);
+		sli_cpc_frame_list_push_back(&data->common.rx_pending, rx);
 		irq_unlock(key);
 		sli_cpc_bus_notify_rx_data_from_drv(bus);
 	} else if (data->rx_valid) {
 		/* Frame dropped after the endpoint was bound: release it */
-		mfd_silabs_ncp_drop_rx_frame(rx);
+		ncp_drop_rx_frame(rx);
 	} else {
 		/* Nothing received: recycle the RX frame */
 		key = irq_lock();
-		sli_cpc_frame_list_push_back(&data->xport.rx_free, rx);
+		sli_cpc_frame_list_push_back(&data->common.rx_free, rx);
 		irq_unlock(key);
 	}
 
 	if (tx) {
 		key = irq_lock();
-		data->tx_inflight--;
-		sli_cpc_frame_list_push_back(&data->xport.tx_done, tx);
+		sli_cpc_frame_list_push_back(&data->common.tx_done, tx);
 		irq_unlock(key);
-		sli_cpc_bus_notify_tx_data_by_drv(bus, &data->xport.tx_done);
+		sli_cpc_bus_notify_tx_data_by_drv(bus, &data->common.tx_done);
 	}
 }
 
 static void ncp_spi_work_handler(struct k_work *work)
 {
 	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
-	struct ncp_spi_data *data = CONTAINER_OF(dwork, struct ncp_spi_data, xport.work);
-	const struct device *dev = data->xport.dev;
+	struct ncp_spi_data *data = CONTAINER_OF(dwork, struct ncp_spi_data, common.work);
+	const struct device *dev = data->common.dev;
 	const struct ncp_spi_config *cfg = dev->config;
 
 	switch (data->state) {
@@ -447,7 +450,8 @@ static void ncp_spi_work_handler(struct k_work *work)
 				LOG_WRN("%s: still waiting for the co-processor", dev->name);
 				data->irq_wait_start = k_uptime_get();
 			}
-			mfd_silabs_ncp_reschedule(&data->xport, NCP_SPI_IRQ_TIMEOUT);
+			(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work,
+							  NCP_SPI_IRQ_TIMEOUT);
 			break;
 		}
 		ncp_spi_start_payload(dev);
@@ -457,50 +461,18 @@ static void ncp_spi_work_handler(struct k_work *work)
 			break;
 		}
 		if (data->xfer_result < 0) {
+			/* What the co-processor got is unknown: retry the frame */
 			LOG_ERR("%s: payload transfer failed: %d", dev->name, data->xfer_result);
-			data->rx_dropped = true;
+			ncp_spi_abort(dev);
+			break;
 		}
 		ncp_spi_payload_done(dev);
 		/* Look for the next transaction */
-		mfd_silabs_ncp_wakeup(&data->xport);
+		(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work, K_NO_WAIT);
 		break;
-	}
-}
-
-/* Keep the pool of RX frames full. Called from the core when a RX frame is
- * released, and from the transport itself.
- */
-static void ncp_spi_refill_rx(const struct device *dev)
-{
-	struct ncp_spi_data *data = dev->data;
-	sl_cpc_frame_t *frame;
-	unsigned int key;
-	bool was_empty;
-
-	key = irq_lock();
-	was_empty = sli_cpc_frame_list_empty(&data->xport.rx_free);
-	irq_unlock(key);
-
-	while (true) {
-		key = irq_lock();
-		if (sli_cpc_frame_list_get_len(&data->xport.rx_free) >=
-		    CONFIG_MFD_SILABS_NCP_RX_QUEUE_SIZE) {
-			irq_unlock(key);
-			break;
-		}
-		irq_unlock(key);
-
-		frame = sli_cpc_frame_new(&data->xport.common.cpc_bus, true);
-		if (!frame) {
-			break;
-		}
-		key = irq_lock();
-		sli_cpc_frame_list_push_back(&data->xport.rx_free, frame);
-		irq_unlock(key);
-	}
-
-	if (was_empty) {
-		mfd_silabs_ncp_wakeup(&data->xport);
+	default:
+		__ASSERT(false, "%s: invalid state %d", dev->name, data->state);
+		break;
 	}
 }
 
@@ -518,11 +490,11 @@ static sl_status_t ncp_spi_drv_init(sl_cpc_bus_t *bus)
 static sl_status_t ncp_spi_drv_start_rx(sl_cpc_bus_t *bus)
 {
 	struct ncp_spi_data *data = ncp_spi_data_from_bus(bus);
-	const struct device *dev = data->xport.dev;
+	const struct device *dev = data->common.dev;
 	const struct ncp_spi_config *cfg = dev->config;
 	int ret;
 
-	ncp_spi_refill_rx(dev);
+	ncp_refill_rx(&data->common);
 
 	ret = gpio_pin_interrupt_configure_dt(&cfg->irq, GPIO_INT_EDGE_TO_ACTIVE);
 	if (ret < 0) {
@@ -530,8 +502,8 @@ static sl_status_t ncp_spi_drv_start_rx(sl_cpc_bus_t *bus)
 		return SL_STATUS_FAIL;
 	}
 
-	data->xport.running = true;
-	mfd_silabs_ncp_wakeup(&data->xport);
+	data->common.running = true;
+	(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work, K_NO_WAIT);
 
 	return SL_STATUS_OK;
 }
@@ -539,11 +511,14 @@ static sl_status_t ncp_spi_drv_start_rx(sl_cpc_bus_t *bus)
 static void ncp_spi_drv_deinit(sl_cpc_bus_t *bus)
 {
 	struct ncp_spi_data *data = ncp_spi_data_from_bus(bus);
-	const struct device *dev = data->xport.dev;
+	const struct device *dev = data->common.dev;
 	const struct ncp_spi_config *cfg = dev->config;
 
-	data->xport.running = false;
+	data->common.running = false;
 	gpio_pin_interrupt_configure_dt(&cfg->irq, GPIO_INT_DISABLE);
+	(void)k_work_cancel_delayable_sync(&data->common.work, &(struct k_work_sync){});
+	/* Nothing has been queued yet when the start of the bus fails */
+	__ASSERT(data->state == NCP_SPI_IDLE, "%s: transaction in flight", dev->name);
 }
 
 static sl_status_t ncp_spi_drv_read(sl_cpc_bus_t *bus, sli_cpc_frame_list_t *frames)
@@ -552,27 +527,10 @@ static sl_status_t ncp_spi_drv_read(sl_cpc_bus_t *bus, sli_cpc_frame_list_t *fra
 	unsigned int key;
 
 	key = irq_lock();
-	sli_cpc_frame_list_extend(frames, &data->xport.rx_pending);
+	sli_cpc_frame_list_extend(frames, &data->common.rx_pending);
 	irq_unlock(key);
 
 	return sli_cpc_frame_list_empty(frames) ? SL_STATUS_EMPTY : SL_STATUS_OK;
-}
-
-static uint32_t ncp_spi_drv_get_available_write_frame_slots(sl_cpc_bus_t *bus)
-{
-	struct ncp_spi_data *data = ncp_spi_data_from_bus(bus);
-	uint32_t used;
-	unsigned int key;
-
-	key = irq_lock();
-	used = sli_cpc_frame_list_get_len(&data->xport.tx_queue) + data->tx_inflight;
-	irq_unlock(key);
-
-	if (used >= CONFIG_MFD_SILABS_NCP_TX_QUEUE_SIZE) {
-		return 0;
-	}
-
-	return CONFIG_MFD_SILABS_NCP_TX_QUEUE_SIZE - used;
 }
 
 static uint32_t ncp_spi_drv_write(sl_cpc_bus_t *bus, sli_cpc_frame_list_t *frames)
@@ -582,30 +540,30 @@ static uint32_t ncp_spi_drv_write(sl_cpc_bus_t *bus, sli_cpc_frame_list_t *frame
 	sl_cpc_frame_t *frame;
 	unsigned int key;
 
-	if (ncp_spi_drv_get_available_write_frame_slots(bus) < count) {
-		LOG_ERR("%s: TX queue overflow", data->xport.dev->name);
+	if (ncp_write_slots(&data->common) < count) {
+		LOG_ERR("%s: TX queue overflow", data->common.dev->name);
 		return 0;
 	}
 
 	SLI_CPC_FRAME_LIST_FOR_EACH(frames, frame) {
 		if (frame->payload && !frame->payload_csum_is_valid) {
-			frame->payload_csum = sli_cpc_get_csum_payload(frame->payload);
+			sys_put_le16(sli_cpc_crc_buf(frame->payload), frame->payload_csum_le);
 			frame->payload_csum_is_valid = true;
 		}
 	}
 
 	key = irq_lock();
-	sli_cpc_frame_list_extend(&data->xport.tx_queue, frames);
+	sli_cpc_frame_list_extend(&data->common.tx_queue, frames);
 	irq_unlock(key);
 
-	mfd_silabs_ncp_wakeup(&data->xport);
+	(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work, K_NO_WAIT);
 
 	return count;
 }
 
 static void ncp_spi_drv_on_rx_frame_free(sl_cpc_bus_t *bus)
 {
-	ncp_spi_refill_rx(ncp_spi_data_from_bus(bus)->xport.dev);
+	ncp_refill_rx(&ncp_spi_data_from_bus(bus)->common);
 }
 
 static void ncp_spi_drv_get_local_capabilities(sl_cpc_bus_t *bus, const void **caps_p,
@@ -630,7 +588,8 @@ static sl_status_t ncp_spi_drv_set_remote_capabilities(sl_cpc_bus_t *bus, const 
 
 	remote_speed = sys_get_le32(remote->max_speed_le);
 	if (remote_speed && remote_speed < data->spi_cfg->frequency) {
-		LOG_INF("%s: clamping SPI frequency to %u Hz", data->xport.dev->name, remote_speed);
+		LOG_INF("%s: clamping SPI frequency to %u Hz", data->common.dev->name,
+			remote_speed);
 		data->spi_cfg_clamped = *data->spi_cfg;
 		data->spi_cfg_clamped.frequency = remote_speed;
 		data->spi_cfg = &data->spi_cfg_clamped;
@@ -645,7 +604,7 @@ static const sli_cpc_drv_ops_t ncp_spi_drv_ops = {
 	.deinit = ncp_spi_drv_deinit,
 	.read = ncp_spi_drv_read,
 	.write = ncp_spi_drv_write,
-	.get_available_write_frame_slots = ncp_spi_drv_get_available_write_frame_slots,
+	.get_available_write_frame_slots = ncp_drv_write_slots,
 	.on_rx_frame_free = ncp_spi_drv_on_rx_frame_free,
 	.get_local_capabilities = ncp_spi_drv_get_local_capabilities,
 	.set_remote_capabilities = ncp_spi_drv_set_remote_capabilities,
@@ -662,7 +621,7 @@ static int ncp_spi_init(const struct device *dev)
 		return -ENODEV;
 	}
 
-	ret = mfd_silabs_ncp_common_init(dev, &data->xport, ncp_spi_work_handler);
+	ret = ncp_common_init(&data->common, dev, ncp_spi_work_handler);
 	if (ret < 0) {
 		return ret;
 	}
@@ -679,7 +638,10 @@ static int ncp_spi_init(const struct device *dev)
 			return ret;
 		}
 		k_sleep(K_MSEC(10));
-		gpio_pin_set_dt(&cfg->reset, 0);
+		ret = gpio_pin_set_dt(&cfg->reset, 0);
+		if (ret < 0) {
+			return ret;
+		}
 		k_sleep(K_MSEC(100));
 	}
 
@@ -701,7 +663,7 @@ static int ncp_spi_init(const struct device *dev)
 		return ret;
 	}
 
-	return mfd_silabs_ncp_bus_start(dev, &ncp_spi_drv_ops);
+	return ncp_bus_start(&data->common, &ncp_spi_drv_ops);
 }
 
 #define NCP_SPI_DEFINE(inst)                                                                       \

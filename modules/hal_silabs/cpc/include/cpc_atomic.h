@@ -10,9 +10,9 @@
 
 #include <zephyr/irq.h>
 
-#define MCU_DECLARE_IRQ_STATE unsigned int __cpc_irq_key
-#define MCU_ENTER_CRITICAL()  (__cpc_irq_key = irq_lock())
-#define MCU_EXIT_CRITICAL()   irq_unlock(__cpc_irq_key)
+#define MCU_DECLARE_IRQ_STATE unsigned int cpc_irq_key
+#define MCU_ENTER_CRITICAL()  (cpc_irq_key = irq_lock())
+#define MCU_EXIT_CRITICAL()   irq_unlock(cpc_irq_key)
 #define MCU_ENTER_ATOMIC()    MCU_ENTER_CRITICAL()
 #define MCU_EXIT_ATOMIC()     MCU_EXIT_CRITICAL()
 
