@@ -74,6 +74,13 @@ sl_status_t sli_cpc_timer_start_timer_ms(sli_cpc_timer_t *timer, uint32_t timeou
 				   callback_data);
 }
 
+sl_status_t sli_cpc_timer_start_timer_us(sli_cpc_timer_t *timer, uint32_t timeout_us,
+					 sli_cpc_timer_callback_t callback, void *callback_data)
+{
+	return sli_cpc_timer_start(timer, k_us_to_ticks_ceil32(timeout_us), callback,
+				   callback_data);
+}
+
 sl_status_t sli_cpc_timer_restart(sli_cpc_timer_t *timer, uint32_t timeout,
 				  sli_cpc_timer_callback_t callback, void *callback_data)
 {

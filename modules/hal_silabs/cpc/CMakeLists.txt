@@ -28,6 +28,13 @@ zephyr_library_sources(
   src/sli_cpc_timer.c
 )
 
+if(CONFIG_SILABS_CPC_SLEEPY_REMOTE OR CONFIG_SILABS_CPC_PM_RUNTIME)
+  zephyr_library_sources(
+    ${cpc_dir}/src/sli_cpc_wake.c
+    src/sli_cpc_pin.c
+  )
+endif()
+
 # Platform bits of the Simplicity SDK that the core relies on. Silicon Labs
 # SoCs already build them.
 if(NOT CONFIG_HAS_SILABS_SISDK AND NOT CONFIG_HAS_SILABS_WISECONNECT)
