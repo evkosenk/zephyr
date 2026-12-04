@@ -26,6 +26,25 @@ config NUM_PREEMPT_PRIORITIES
 
 if SILABS_CPC
 
+config SILABS_CPC_SLEEPY_REMOTE
+	bool
+	depends on GPIO
+	help
+	  Build the wake-out support of the CPC core: the co-processor may
+	  sleep, and the core drives a GPIO to wake it up before it transmits
+	  and releases it when the transmit queue is empty. Selected by the
+	  drivers whose co-processor has a wake line.
+
+config SILABS_CPC_PM_RUNTIME
+	bool
+	depends on GPIO
+	help
+	  Build the wake-in support of the CPC core: the co-processor drives a
+	  GPIO to wake the host up before it transmits, and the core holds a
+	  power management reference on the bus while the line is asserted or
+	  frames are in flight. Selected by the drivers whose co-processor can
+	  wake the host.
+
 module = SILABS_CPC
 module-str = silabs_cpc
 source "subsys/logging/Kconfig.template.log_config"
