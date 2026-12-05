@@ -171,6 +171,12 @@ int ncp_bus_start(struct ncp_common *common, const sli_cpc_drv_ops_t *ops,
 		.wake_out_pin = wake->gpio,
 		.wake_out_delay_us = wake->delay_us,
 #endif
+#if defined(CONFIG_SILABS_CPC_PM_RUNTIME)
+		.power_mode = wake->host_gpio.port != NULL ? SL_CPC_POWER_MODE_WAKE_FROM_GPIO
+							   : SL_CPC_POWER_MODE_ALWAYS_ON,
+		.wake_in_pin = wake->host_gpio,
+		.wake_in_response = SL_CPC_WAKE_IN_RESPONSE_NONE,
+#endif
 	};
 	sl_status_t status;
 	int ret = 0;
@@ -209,6 +215,24 @@ void sli_cpc_port_pm_runtime_put(const sl_cpc_bus_t *bus)
 {
 	ncp_bus_put(CONTAINER_OF(bus, struct ncp_common, cpc_bus));
 }
+
+#if defined(CONFIG_SILABS_CPC_PM_RUNTIME)
+/*
+ * Called by the core from the initialization of the bus and from its thread:
+ * for each frame to send and while the co-processor asserts host-wake-gpios.
+ */
+sl_status_t ncp_drv_pm_runtime_resume(sl_cpc_bus_t *bus)
+{
+	ncp_bus_get(CONTAINER_OF(bus, struct ncp_common, cpc_bus));
+
+	return SL_STATUS_OK;
+}
+
+void ncp_drv_pm_runtime_suspend(sl_cpc_bus_t *bus)
+{
+	ncp_bus_put(CONTAINER_OF(bus, struct ncp_common, cpc_bus));
+}
+#endif
 
 void ncp_refill_rx(struct ncp_common *common)
 {

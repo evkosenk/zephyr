@@ -8,6 +8,8 @@ menuconfig MFD_SILABS_NCP
 	select SILABS_CPC
 	select SILABS_CPC_SLEEPY_REMOTE if GPIO && \
 		$(dt_compat_any_has_prop,$(DT_COMPAT_SILABS_NCP),wake-gpios)
+	select SILABS_CPC_PM_RUNTIME if GPIO && \
+		$(dt_compat_any_has_prop,$(DT_COMPAT_SILABS_NCP),host-wake-gpios)
 	select EXPERIMENTAL
 	help
 	  Enable the driver for Silicon Labs network co-processors. The host
