@@ -75,6 +75,11 @@ sl_status_t sli_cpc_pin_configure_interrupt(sli_cpc_pin_t *pin, sli_cpc_pin_call
 		goto err;
 	}
 
+	/* An edge before the interrupt was enabled is lost: the callback reads
+	 * the level, let it see a line that is already asserted.
+	 */
+	callback(context);
+
 	return SL_STATUS_OK;
 
 err:
