@@ -84,6 +84,8 @@ struct ncp_uart_data {
 	/* Bit i is set while rx_bufs[i] is owned by the UART */
 	atomic_t rx_bufs_used;
 	bool rx_enabled;
+	/* Reception is being disabled to suspend the UART */
+	bool rx_stopping;
 	struct ring_buf rx_rb;
 	uint8_t rx_rb_buf[CONFIG_MFD_SILABS_NCP_UART_RX_RING_BUF_SIZE];
 	/* Reception state machine */
@@ -476,21 +478,22 @@ static void ncp_uart_work_handler(struct k_work *work)
 	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
 	struct ncp_uart_data *data = CONTAINER_OF(dwork, struct ncp_uart_data, common.work);
 	const struct device *dev = data->common.dev;
+	bool active;
 
 	if (atomic_test_and_clear_bit(&data->events, NCP_UART_EVENT_RX_DISABLED)) {
-		data->rx_enabled = false;
-		if (data->common.running) {
+		if (data->common.running && !data->rx_stopping) {
 			LOG_WRN("%s: reception stopped, restarting", dev->name);
-			if (ncp_uart_rx_enable(dev) < 0) {
-				atomic_set_bit(&data->events, NCP_UART_EVENT_RX_DISABLED);
-				(void)k_work_reschedule_for_queue(&data->common.wq,
-								  &data->common.work,
-								  NCP_UART_RETRY_DELAY);
-			}
 		}
+		data->rx_enabled = false;
+		data->rx_stopping = false;
 	}
+	active = ncp_bus_update(&data->common);
 	if (!data->common.running) {
 		return;
+	}
+	if (active && !data->rx_enabled && ncp_uart_rx_enable(dev) < 0) {
+		(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work,
+						  NCP_UART_RETRY_DELAY);
 	}
 	if (atomic_test_and_clear_bit(&data->events, NCP_UART_EVENT_RX_OVERRUN)) {
 		LOG_WRN("%s: RX ring buffer overrun, consider a larger "
@@ -499,10 +502,44 @@ static void ncp_uart_work_handler(struct k_work *work)
 	}
 
 	ncp_uart_tx_complete(dev);
+	/* What was received before the UART was suspended is still parsed */
 	while (ncp_uart_rx_step(dev)) {
 	}
-	ncp_uart_tx(dev);
+	if (active) {
+		ncp_uart_tx(dev);
+	}
 }
+
+static int ncp_uart_bus_suspend(const struct device *dev)
+{
+	const struct ncp_uart_config *cfg = dev->config;
+	struct ncp_uart_data *data = dev->data;
+	int ret;
+
+	if (data->tx_frame != NULL) {
+		return -EAGAIN;
+	}
+	if (!data->rx_enabled) {
+		return 0;
+	}
+	if (!data->rx_stopping) {
+		/* The UART reports what it holds, then UART_RX_DISABLED */
+		ret = uart_rx_disable(cfg->uart);
+		if (ret < 0) {
+			LOG_ERR("%s: cannot disable reception: %d", dev->name, ret);
+			data->rx_enabled = false;
+			return 0;
+		}
+		data->rx_stopping = true;
+	}
+
+	return -EAGAIN;
+}
+
+/* The work handler enables the reception again */
+static const struct ncp_bus_ops ncp_uart_bus_ops = {
+	.suspend = ncp_uart_bus_suspend,
+};
 
 /*
  * CPC driver operations
@@ -606,7 +643,8 @@ static int ncp_uart_init(const struct device *dev)
 		return -ENODEV;
 	}
 
-	ret = ncp_common_init(&data->common, dev, cfg->uart, ncp_uart_work_handler);
+	ret = ncp_common_init(&data->common, dev, cfg->uart, &ncp_uart_bus_ops,
+			      ncp_uart_work_handler);
 	if (ret < 0) {
 		return ret;
 	}

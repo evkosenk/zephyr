@@ -303,7 +303,7 @@ static void ncp_sdio_work_handler(struct k_work *work)
 	bool sent;
 	int ret;
 
-	if (!data->common.running) {
+	if (!ncp_bus_update(&data->common) || !data->common.running) {
 		return;
 	}
 
@@ -337,6 +337,38 @@ static void ncp_sdio_work_handler(struct k_work *work)
 						NCP_SDIO_POLL_INTERVAL);
 	}
 }
+
+static void ncp_sdio_bus_resume(const struct device *dev)
+{
+	struct ncp_sdio_data *data = dev->data;
+	int ret;
+
+	if (!data->polling) {
+		ret = ncp_sdio_enable_card_int(dev);
+		if (ret < 0) {
+			LOG_ERR("%s: cannot enable card interrupt: %d", dev->name, ret);
+		}
+	}
+	/* The card may have raised its interrupt while the host slept */
+	(void)atomic_set(&data->card_int_pending, 1);
+}
+
+static int ncp_sdio_bus_suspend(const struct device *dev)
+{
+	const struct ncp_sdio_config *cfg = dev->config;
+	struct ncp_sdio_data *data = dev->data;
+
+	if (!data->polling) {
+		(void)sdhc_disable_interrupt(cfg->sdhc, SDHC_INT_SDIO);
+	}
+
+	return 0;
+}
+
+static const struct ncp_bus_ops ncp_sdio_bus_ops = {
+	.resume = ncp_sdio_bus_resume,
+	.suspend = ncp_sdio_bus_suspend,
+};
 
 /*
  * CPC driver operations
@@ -558,7 +590,8 @@ static int ncp_sdio_init(const struct device *dev)
 		return -ENODEV;
 	}
 
-	ret = ncp_common_init(&data->common, dev, cfg->sdhc, ncp_sdio_work_handler);
+	ret = ncp_common_init(&data->common, dev, cfg->sdhc, &ncp_sdio_bus_ops,
+			      ncp_sdio_work_handler);
 	if (ret < 0) {
 		return ret;
 	}

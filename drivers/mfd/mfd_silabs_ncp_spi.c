@@ -426,6 +426,10 @@ static void ncp_spi_work_handler(struct k_work *work)
 	const struct device *dev = data->common.dev;
 	const struct ncp_spi_config *cfg = dev->config;
 
+	if (!ncp_bus_update(&data->common)) {
+		return;
+	}
+
 	switch (data->state) {
 	case NCP_SPI_IDLE:
 		if (ncp_spi_transaction_needed(dev)) {
@@ -475,6 +479,35 @@ static void ncp_spi_work_handler(struct k_work *work)
 		break;
 	}
 }
+
+static void ncp_spi_bus_resume(const struct device *dev)
+{
+	const struct ncp_spi_config *cfg = dev->config;
+	int ret;
+
+	ret = gpio_pin_interrupt_configure_dt(&cfg->irq, GPIO_INT_EDGE_TO_ACTIVE);
+	if (ret < 0) {
+		LOG_ERR("%s: cannot enable IRQ: %d", dev->name, ret);
+	}
+}
+
+static int ncp_spi_bus_suspend(const struct device *dev)
+{
+	const struct ncp_spi_config *cfg = dev->config;
+	struct ncp_spi_data *data = dev->data;
+
+	if (data->state != NCP_SPI_IDLE) {
+		return -EAGAIN;
+	}
+	(void)gpio_pin_interrupt_configure_dt(&cfg->irq, GPIO_INT_DISABLE);
+
+	return 0;
+}
+
+static const struct ncp_bus_ops ncp_spi_bus_ops = {
+	.resume = ncp_spi_bus_resume,
+	.suspend = ncp_spi_bus_suspend,
+};
 
 /*
  * CPC driver operations
@@ -621,7 +654,8 @@ static int ncp_spi_init(const struct device *dev)
 		return -ENODEV;
 	}
 
-	ret = ncp_common_init(&data->common, dev, cfg->spi.bus, ncp_spi_work_handler);
+	ret = ncp_common_init(&data->common, dev, cfg->spi.bus, &ncp_spi_bus_ops,
+			      ncp_spi_work_handler);
 	if (ret < 0) {
 		return ret;
 	}
