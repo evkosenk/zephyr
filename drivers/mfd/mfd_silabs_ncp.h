@@ -48,6 +48,20 @@ struct ncp_wake_config {
 	}
 
 /*
+ * Use of the bus controller by a transport, called from its work queue by
+ * ncp_bus_update().
+ */
+struct ncp_bus_ops {
+	/* Start using the bus controller, after it was resumed. Optional */
+	void (*resume)(const struct device *dev);
+	/* Stop using the bus controller, before it is suspended. Returns
+	 * -EAGAIN while a transfer is in flight: the transport calls
+	 * ncp_bus_update() again when it ends.
+	 */
+	int (*suspend)(const struct device *dev);
+};
+
+/*
  * Common part of the data of a transport. Must be the first member of the
  * data of every transport: the services of the device find it there.
  */
@@ -63,6 +77,13 @@ struct ncp_common {
 	const struct device *dev;
 	/* Controller of the bus the co-processor sits on */
 	const struct device *bus_dev;
+	const struct ncp_bus_ops *bus_ops;
+	/* Users of the bus: the initialization of the device and the CPC core */
+	atomic_t bus_users;
+	/* The bus controller is resumed and used by the transport. Owned by
+	 * the work queue.
+	 */
+	bool bus_active;
 	/* Runs the transport on the work queue */
 	struct k_work_delayable work;
 	/* The CPC bus is started */
@@ -80,11 +101,20 @@ struct ncp_common {
 /*
  * Initialize the common data of a "silabs,ncp" device and start its work queue,
  * with the given work handler. bus_dev is the controller of the bus of the
- * device. Called by the transports at the beginning of their device
- * initialization, before anything can schedule work.
+ * device, resumed until ncp_bus_start() returns so that the transport can
+ * initialize the co-processor. Called by the transports at the beginning of
+ * their device initialization, before anything can schedule work.
  */
 int ncp_common_init(struct ncp_common *common, const struct device *dev,
-		    const struct device *bus_dev, k_work_handler_t handler);
+		    const struct device *bus_dev, const struct ncp_bus_ops *bus_ops,
+		    k_work_handler_t handler);
+
+/*
+ * Resume or suspend the bus controller as its users require. Called by the
+ * transports from their work handler, before they touch the bus. Returns true
+ * when the transport may use the bus.
+ */
+bool ncp_bus_update(struct ncp_common *common);
 
 /*
  * Assert the wake line, if any, so that the co-processor stays awake while the

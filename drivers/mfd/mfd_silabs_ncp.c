@@ -13,6 +13,8 @@
 
 LOG_MODULE_REGISTER(mfd_silabs_ncp, CONFIG_MFD_LOG_LEVEL);
 
+#define NCP_BUS_RETRY_DELAY K_MSEC(10)
+
 /* Kconfig cannot express NUM_COOP_PRIORITIES-1 as a range bound */
 BUILD_ASSERT(CONFIG_MFD_SILABS_NCP_WQ_PRIORITY < CONFIG_NUM_COOP_PRIORITIES,
 	     "MFD_SILABS_NCP_WQ_PRIORITY must be a cooperative priority");
@@ -48,14 +50,27 @@ int mfd_silabs_ncp_wq_reschedule(const struct device *dev, struct k_work_delayab
 }
 
 int ncp_common_init(struct ncp_common *common, const struct device *dev,
-		    const struct device *bus_dev, k_work_handler_t handler)
+		    const struct device *bus_dev, const struct ncp_bus_ops *bus_ops,
+		    k_work_handler_t handler)
 {
 	const struct k_work_queue_config cfg = {
 		.name = dev->name,
 	};
+	int ret;
 
 	common->dev = dev;
 	common->bus_dev = bus_dev;
+	common->bus_ops = bus_ops;
+
+	/* Held by the initialization of the device, until ncp_bus_start() */
+	ret = pm_device_runtime_get(bus_dev);
+	if (ret < 0) {
+		LOG_ERR("%s: cannot resume %s: %d", dev->name, bus_dev->name, ret);
+		return ret;
+	}
+	(void)atomic_set(&common->bus_users, 1);
+	common->bus_active = true;
+
 	sli_cpc_frame_list_init(&common->tx_queue);
 	sli_cpc_frame_list_init(&common->tx_done);
 	sli_cpc_frame_list_init(&common->rx_free);
@@ -66,6 +81,57 @@ int ncp_common_init(struct ncp_common *common, const struct device *dev,
 			   K_PRIO_COOP(CONFIG_MFD_SILABS_NCP_WQ_PRIORITY), &cfg);
 
 	return 0;
+}
+
+static void ncp_bus_get(struct ncp_common *common)
+{
+	if (atomic_inc(&common->bus_users) == 0) {
+		(void)k_work_reschedule_for_queue(&common->wq, &common->work, K_NO_WAIT);
+	}
+}
+
+static void ncp_bus_put(struct ncp_common *common)
+{
+	atomic_val_t users = atomic_dec(&common->bus_users);
+
+	__ASSERT(users > 0, "%s: unbalanced bus release", common->dev->name);
+	if (users == 1) {
+		(void)k_work_reschedule_for_queue(&common->wq, &common->work, K_NO_WAIT);
+	}
+}
+
+bool ncp_bus_update(struct ncp_common *common)
+{
+	bool needed = atomic_get(&common->bus_users) > 0;
+	int ret;
+
+	if (needed && !common->bus_active) {
+		ret = pm_device_runtime_get(common->bus_dev);
+		if (ret < 0) {
+			LOG_ERR("%s: cannot resume %s: %d", common->dev->name,
+				common->bus_dev->name, ret);
+			(void)k_work_reschedule_for_queue(&common->wq, &common->work,
+							  NCP_BUS_RETRY_DELAY);
+			return false;
+		}
+		common->bus_active = true;
+		if (common->bus_ops->resume != NULL) {
+			common->bus_ops->resume(common->dev);
+		}
+	} else if (!needed && common->bus_active) {
+		ret = common->bus_ops->suspend(common->dev);
+		if (ret == -EAGAIN) {
+			return true;
+		}
+		common->bus_active = false;
+		ret = pm_device_runtime_put(common->bus_dev);
+		if (ret < 0) {
+			LOG_ERR("%s: cannot release %s: %d", common->dev->name,
+				common->bus_dev->name, ret);
+		}
+	}
+
+	return common->bus_active;
 }
 
 #if defined(CONFIG_SILABS_CPC_SLEEPY_REMOTE)
@@ -107,48 +173,41 @@ int ncp_bus_start(struct ncp_common *common, const sli_cpc_drv_ops_t *ops,
 #endif
 	};
 	sl_status_t status;
+	int ret = 0;
 
 	status = sli_cpc_bus_init(bus, &cfg, ops);
 	if (status != SL_STATUS_OK) {
 		LOG_ERR("%s: CPC bus init failed: %d", dev->name, status);
-		return -EIO;
+		ret = -EIO;
+		goto out;
 	}
 
 	status = sl_cpc_bus_start(bus);
 	if (status != SL_STATUS_OK) {
 		LOG_ERR("%s: CPC bus start failed: %d", dev->name, status);
 		sli_cpc_bus_deinit(bus);
-		return -EIO;
+		ret = -EIO;
 	}
 
-	return 0;
+out:
+	/* The CPC core holds the bus from now on, as long as it needs it */
+	ncp_bus_put(common);
+
+	return ret;
 }
 
 /*
- * Called by the core from the initialization of the bus and from its thread,
- * never from an interrupt.
+ * Called by the core from the initialization of the bus, not from an
+ * interrupt. The work queue resumes or suspends the bus controller.
  */
 void sli_cpc_port_pm_runtime_get(const sl_cpc_bus_t *bus)
 {
-	const struct ncp_common *common = CONTAINER_OF(bus, struct ncp_common, cpc_bus);
-	int ret;
-
-	ret = pm_device_runtime_get(common->bus_dev);
-	if (ret < 0) {
-		LOG_ERR("%s: cannot resume %s: %d", common->dev->name, common->bus_dev->name, ret);
-	}
+	ncp_bus_get(CONTAINER_OF(bus, struct ncp_common, cpc_bus));
 }
 
 void sli_cpc_port_pm_runtime_put(const sl_cpc_bus_t *bus)
 {
-	const struct ncp_common *common = CONTAINER_OF(bus, struct ncp_common, cpc_bus);
-	int ret;
-
-	ret = pm_device_runtime_put(common->bus_dev);
-	if (ret < 0) {
-		LOG_ERR("%s: cannot release %s: %d", common->dev->name, common->bus_dev->name,
-			ret);
-	}
+	ncp_bus_put(CONTAINER_OF(bus, struct ncp_common, cpc_bus));
 }
 
 void ncp_refill_rx(struct ncp_common *common)
