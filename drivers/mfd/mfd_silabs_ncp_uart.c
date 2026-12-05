@@ -630,6 +630,10 @@ static const sli_cpc_drv_ops_t ncp_uart_drv_ops = {
 	.write = ncp_uart_drv_write,
 	.get_available_write_frame_slots = ncp_drv_write_slots,
 	.on_rx_frame_free = ncp_uart_drv_on_rx_frame_free,
+#if defined(CONFIG_SILABS_CPC_PM_RUNTIME)
+	.pm_runtime_resume = ncp_drv_pm_runtime_resume,
+	.pm_runtime_suspend = ncp_drv_pm_runtime_suspend,
+#endif
 };
 
 static int ncp_uart_init(const struct device *dev)

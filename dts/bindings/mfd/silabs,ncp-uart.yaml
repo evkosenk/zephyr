@@ -51,6 +51,18 @@ properties:
       Without this property, the host waits until the co-processor
       confirms that it is awake, which the co-processor must support.
 
+  host-wake-gpios:
+    type: phandle-array
+    description: |
+      Optional wake line driven by the co-processor to wake the host up
+      before it transmits. The line is active low and read by its physical
+      level. While it is high and the host has nothing to transmit, the
+      host suspends the bus controller with the device runtime power
+      management. The co-processor must wait long enough after asserting
+      the line for the host to resume, the host does not confirm it. To
+      wake the host from a system sleep state, the line must also be a wake
+      up source of the SoC.
+
   reset-gpios:
     type: phandle-array
     description: |

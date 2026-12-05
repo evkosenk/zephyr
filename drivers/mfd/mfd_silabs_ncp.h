@@ -29,15 +29,19 @@
 #include "sli_cpc_memory.h"
 
 /*
- * Wake line of the co-processor, from the wake-gpios and wake-delay-us
- * properties. The line is active low and driven by its physical level.
+ * Wake lines between the host and the co-processor, from the wake-gpios,
+ * wake-delay-us and host-wake-gpios properties. The lines are active low and
+ * accessed by their physical level.
  */
 struct ncp_wake_config {
+	/* Driven by the host to wake the co-processor up */
 	struct gpio_dt_spec gpio;
 	/* Wait for the co-processor to confirm that it is awake */
 	bool confirm;
 	/* Otherwise, wait this delay before the first frame */
 	uint32_t delay_us;
+	/* Driven by the co-processor to wake the host up */
+	struct gpio_dt_spec host_gpio;
 };
 
 #define NCP_WAKE_CONFIG_INST(inst)                                                                 \
@@ -45,6 +49,7 @@ struct ncp_wake_config {
 		.gpio = GPIO_DT_SPEC_INST_GET_OR(inst, wake_gpios, {0}),                           \
 		.confirm = !DT_INST_NODE_HAS_PROP(inst, wake_delay_us),                            \
 		.delay_us = DT_INST_PROP_OR(inst, wake_delay_us, 0),                               \
+		.host_gpio = GPIO_DT_SPEC_INST_GET_OR(inst, host_wake_gpios, {0}),                 \
 	}
 
 /*
@@ -128,6 +133,12 @@ int ncp_wake_hold(const struct ncp_wake_config *wake);
  */
 int ncp_bus_start(struct ncp_common *common, const sli_cpc_drv_ops_t *ops,
 		  const struct ncp_wake_config *wake);
+
+#if defined(CONFIG_SILABS_CPC_PM_RUNTIME)
+/* Driver operations: the CPC core needs the bus, or does not anymore */
+sl_status_t ncp_drv_pm_runtime_resume(sl_cpc_bus_t *bus);
+void ncp_drv_pm_runtime_suspend(sl_cpc_bus_t *bus);
+#endif
 
 /*
  * Take every RX frame the pool can give, so that the transport receives ahead

@@ -577,6 +577,10 @@ static const sli_cpc_drv_ops_t ncp_sdio_drv_ops = {
 	.on_rx_frame_free = ncp_sdio_drv_on_rx_frame_free,
 	.get_local_capabilities = ncp_sdio_drv_get_local_capabilities,
 	.set_remote_capabilities = ncp_sdio_drv_set_remote_capabilities,
+#if defined(CONFIG_SILABS_CPC_PM_RUNTIME)
+	.pm_runtime_resume = ncp_drv_pm_runtime_resume,
+	.pm_runtime_suspend = ncp_drv_pm_runtime_suspend,
+#endif
 };
 
 static int ncp_sdio_init(const struct device *dev)
