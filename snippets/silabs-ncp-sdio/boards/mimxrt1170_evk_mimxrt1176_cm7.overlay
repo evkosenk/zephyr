@@ -1,0 +1,42 @@
+/*
+ * Copyright (c) 2026 Silicon Laboratories Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Silicon Labs NCP on the M.2 SDIO slot of the MIMXRT1170-EVKB (USDHC1),
+ * reset on GPIO_AD_16 (M.2 SDIO_RST#). Wake lines on the Arduino header:
+ *   D7 (GPIO_AD_14) host to co-processor wake, output,
+ *   D8 (GPIO_AD_07) co-processor to host wake, input. Routed to GPIO3,
+ *   the CM7 has no interrupt for GPIO9.
+ */
+
+/ {
+	chosen {
+		zephyr,bt-hci = &ncp_hci;
+	};
+};
+
+&bt_hci_uart {
+	status = "disabled";
+};
+
+&m2_hci_uart {
+	status = "disabled";
+};
+
+&usdhc1 {
+	/delete-property/ detect-dat3;
+	/delete-property/ cd-gpios;
+	non-removable;
+	/delete-node/ sdmmc;
+
+	ncp: ncp {
+		compatible = "silabs,ncp";
+		reset-gpios = <&gpio9 15 GPIO_ACTIVE_LOW>;
+		wake-gpios = <&gpio9 13 GPIO_ACTIVE_LOW>;
+		host-wake-gpios = <&gpio3 6 GPIO_ACTIVE_LOW>;
+
+		ncp_hci: bt-hci {
+			compatible = "silabs,ncp-hci";
+		};
+	};
+};
