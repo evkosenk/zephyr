@@ -1,0 +1,19 @@
+/*
+ * Copyright (c) 2026 Silicon Laboratories Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/ {
+	euart0: uart-emul {
+		compatible = "zephyr,uart-emul";
+		current-speed = <0>;
+		rx-fifo-size = <256>;
+		tx-fifo-size = <256>;
+		status = "okay";
+
+		ncp: ncp {
+			compatible = "silabs,ncp";
+			wake-gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+		};
+	};
+};

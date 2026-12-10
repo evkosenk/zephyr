@@ -1,0 +1,49 @@
+# Copyright (c) 2026 Silicon Laboratories Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+common:
+  tags:
+    - drivers
+    - mfd
+  platform_allow:
+    - native_sim/native
+    - native_sim/native/64
+  integration_platforms:
+    - native_sim/native
+    - native_sim/native/64
+tests:
+  drivers.mfd.silabs_ncp.wake_out.confirm: {}
+  drivers.mfd.silabs_ncp.wake_out.confirm_race:
+    extra_args: EXTRA_DTC_OVERLAY_FILE=wake_confirm_race.overlay
+  drivers.mfd.silabs_ncp.wake_out.delay:
+    extra_args: EXTRA_DTC_OVERLAY_FILE=wake_delay.overlay
+  drivers.mfd.silabs_ncp.wake_out.zero_delay:
+    extra_args: EXTRA_DTC_OVERLAY_FILE=wake_zero.overlay
+  drivers.mfd.silabs_ncp.wake_in:
+    extra_args: EXTRA_DTC_OVERLAY_FILE=host_wake.overlay
+  drivers.mfd.silabs_ncp.wake_in.start_low:
+    extra_args: EXTRA_DTC_OVERLAY_FILE=host_wake_low.overlay
+  drivers.mfd.silabs_ncp.wake_in.resume_failure:
+    extra_args: EXTRA_DTC_OVERLAY_FILE=host_wake_resume_fail.overlay
+  drivers.mfd.silabs_ncp.wake_both:
+    extra_args: EXTRA_DTC_OVERLAY_FILE=both_wake.overlay
+  drivers.mfd.silabs_ncp.wake_both_confirm:
+    extra_args: EXTRA_DTC_OVERLAY_FILE=both_confirm.overlay
+  drivers.mfd.silabs_ncp.init_failure:
+    extra_args: EXTRA_DTC_OVERLAY_FILE=init_failure.overlay
+  drivers.mfd.silabs_ncp.sdio.poll_sleep:
+    extra_args:
+      - EXTRA_DTC_OVERLAY_FILE=sdio_poll.overlay
+      - EXTRA_CONF_FILE=sdio.conf
+  drivers.mfd.silabs_ncp.sdio.poll_awake:
+    extra_args:
+      - EXTRA_DTC_OVERLAY_FILE=sdio_poll_awake.overlay
+      - EXTRA_CONF_FILE=sdio.conf
+  drivers.mfd.silabs_ncp.sdio.irq_sleep:
+    extra_args:
+      - EXTRA_DTC_OVERLAY_FILE=sdio_irq_sleep.overlay
+      - EXTRA_CONF_FILE=sdio.conf
+  drivers.mfd.silabs_ncp.sdio.init_failure:
+    extra_args:
+      - EXTRA_DTC_OVERLAY_FILE=sdio_init_failure.overlay
+      - EXTRA_CONF_FILE=sdio.conf

@@ -1,0 +1,20 @@
+/*
+ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+&ncp {
+	status = "disabled";
+};
+
+/ {
+	sdhc_test: sdhc-test {
+		compatible = "vnd,sdhc-test";
+		status = "okay";
+
+		ncp_sdio: ncp {
+			compatible = "silabs,ncp";
+			wake-gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+		};
+	};
+};

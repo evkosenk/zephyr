@@ -1,0 +1,9 @@
+/*
+ * Copyright (c) 2026 Silicon Laboratories Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+&ncp {
+	/delete-property/ wake-gpios;
+	host-wake-gpios = <&gpio0 1 GPIO_ACTIVE_LOW>;
+};

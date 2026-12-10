@@ -1,0 +1,9 @@
+/*
+ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+&ncp {
+	host-wake-gpios = <&gpio0 1 GPIO_ACTIVE_LOW>;
+	wake-delay-us = <10000>;
+};

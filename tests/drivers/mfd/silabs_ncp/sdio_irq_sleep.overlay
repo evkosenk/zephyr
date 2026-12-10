@@ -1,0 +1,14 @@
+/*
+ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "sdio_poll.overlay"
+
+&sdhc_test {
+	card-irq;
+};
+
+&ncp_sdio {
+	host-wake-gpios = <&gpio0 1 GPIO_ACTIVE_LOW>;
+};
