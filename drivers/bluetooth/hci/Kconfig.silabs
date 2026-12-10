@@ -297,4 +297,15 @@ config BT_HCI_SILABS_NCP_TX_COUNT
 	int "Number of packets in flight towards the co-processor"
 	default 4
 
+config BT_HCI_SILABS_NCP_ISO_TX_SIZE
+	int "ISO data packet length of the co-processor"
+	depends on BT_ISO_TX
+	range 1 4095
+	default 251
+	help
+	  The ISO_Data_Packet_Length the co-processor reports in LE Read
+	  Buffer Size v2: the host splits the ISO SDUs into HCI ISO data
+	  packets of at most that length, and a packet sent to the
+	  co-processor must fit in one buffer of the driver.
+
 endif # BT_HCI_SILABS_NCP

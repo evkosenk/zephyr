@@ -27,18 +27,48 @@
 LOG_MODULE_REGISTER(hci_silabs_ncp, CONFIG_BT_HCI_DRIVER_LOG_LEVEL);
 
 /* Largest H4 packet in each direction, as a CPC payload */
-#define HCI_RX_MTU                                                                                 \
-	ROUND_UP(MAX(BT_BUF_RX_SIZE, BT_BUF_EVT_SIZE(CONFIG_BT_BUF_EVT_DISCARDABLE_SIZE)),         \
-		 SL_CPC_BUF_MIN_ALIGNMENT)
-#if defined(CONFIG_BT_CONN)
-#define HCI_TX_MTU                                                                                 \
-	ROUND_UP(MAX(BT_BUF_CMD_TX_SIZE, BT_BUF_ACL_SIZE(CONFIG_BT_BUF_ACL_TX_SIZE)),              \
-		 SL_CPC_BUF_MIN_ALIGNMENT)
+#if defined(CONFIG_BT_HCI_HOST)
+#define HCI_RX_DISCARDABLE_SIZE BT_BUF_EVT_SIZE(CONFIG_BT_BUF_EVT_DISCARDABLE_SIZE)
 #else
-#define HCI_TX_MTU ROUND_UP(BT_BUF_CMD_TX_SIZE, SL_CPC_BUF_MIN_ALIGNMENT)
+#define HCI_RX_DISCARDABLE_SIZE 0
 #endif
+#define HCI_RX_MTU                                                                                 \
+	ROUND_UP(MAX(BT_BUF_RX_SIZE, HCI_RX_DISCARDABLE_SIZE), SL_CPC_BUF_MIN_ALIGNMENT)
+#if defined(CONFIG_BT_CONN) || defined(CONFIG_BT_HCI_RAW)
+#define HCI_TX_ACL_SIZE BT_BUF_ACL_SIZE(CONFIG_BT_BUF_ACL_TX_SIZE)
+#else
+#define HCI_TX_ACL_SIZE 0
+#endif
+#if defined(CONFIG_BT_ISO_TX)
+#define HCI_TX_ISO_SIZE BT_BUF_SIZE(BT_HCI_ISO_HDR_SIZE + CONFIG_BT_HCI_SILABS_NCP_ISO_TX_SIZE)
+#else
+#define HCI_TX_ISO_SIZE 0
+#endif
+#define HCI_TX_MTU                                                                                 \
+	ROUND_UP(MAX(BT_BUF_CMD_TX_SIZE, MAX(HCI_TX_ACL_SIZE, HCI_TX_ISO_SIZE)),                   \
+		 SL_CPC_BUF_MIN_ALIGNMENT)
 
+/* An event carries up to 255 bytes, a Command Complete event among them. The
+ * host takes such an event whatever its buffer sizes, so the receive buffers
+ * must hold one together: CPC spreads a payload longer than a buffer over
+ * several of them.
+ */
+BUILD_ASSERT(CONFIG_BT_HCI_SILABS_NCP_RX_COUNT * HCI_RX_MTU >= BT_BUF_EVT_SIZE(UINT8_MAX),
+	     "The receive buffers cannot hold the largest HCI event");
+/* A CPC endpoint bounds the size of its buffers */
+BUILD_ASSERT(HCI_RX_MTU <= SL_CPC_EP_MAX_PAYLOAD_SIZE && HCI_TX_MTU <= SL_CPC_EP_MAX_PAYLOAD_SIZE,
+	     "An HCI packet does not fit in a CPC payload");
+
+/* The co-processor answers the connection and the closing of the endpoint */
 #define HCI_CONNECT_TIMEOUT K_SECONDS(5)
+#define HCI_CLOSE_TIMEOUT   K_SECONDS(5)
+
+/* A TX slot is busy until the co-processor acknowledges the packet. CPC
+ * retransmits an unacknowledged frame every 100 to 500 ms, so a slot held
+ * beyond this timeout means more than the loss of a frame on the link, and
+ * the send fails rather than queuing more packets behind it.
+ */
+#define HCI_TX_SLOT_TIMEOUT K_SECONDS(1)
 
 /* CPC endpoint carrying the HCI packets: the Bluetooth RCP endpoint of CPC */
 #define HCI_NCP_EP_ID 14
@@ -67,14 +97,48 @@ struct hci_ncp_data {
 	struct bt_hci_driver_data common;
 	const struct device *dev;
 	sl_cpc_ep_t ep;
+	/* Signaled by CPC CONNECTED/ERROR and CLOSED events, respectively. */
 	struct k_sem connected;
 	struct k_sem closed;
+	sl_status_t ep_error;
 	/* Received packets waiting for a host buffer, oldest first */
 	struct k_fifo rx_pending;
 	struct k_work rx_work;
+	/* Allow RX delivery to the Bluetooth host. */
 	bool opened;
+	/* Close requested; waiting for CPC to release the endpoint. */
+	bool closing;
 	struct hci_ncp_rx_slot rx_slots[CONFIG_BT_HCI_SILABS_NCP_RX_COUNT];
 };
+
+/* A received packet is a chain of buffers when it is longer than one: the
+ * total length is in the head, the last buffer is the one whose length is the
+ * total length left. The H4 type and the HCI header are always in the head,
+ * only the last buffer of a chain is shorter than HCI_RX_MTU.
+ */
+static const sl_cpc_buf_t *hci_ncp_chain_next(const sl_cpc_buf_t *buf)
+{
+	if (buf->len == buf->tot_len) {
+		return NULL;
+	}
+
+	return CONTAINER_OF(buf->node.node, const sl_cpc_buf_t, node);
+}
+
+/* Append a CPC buffer chain, skipping its first skip bytes. */
+static void hci_ncp_chain_append(struct net_buf *buf, const sl_cpc_buf_t *chain, size_t skip)
+{
+	const sl_cpc_buf_t *cur;
+
+	for (cur = chain; cur != NULL; cur = hci_ncp_chain_next(cur)) {
+		if (skip >= cur->len) {
+			skip -= cur->len;
+			continue;
+		}
+		(void)net_buf_add_mem(buf, (const uint8_t *)cur->ptr + skip, cur->len - skip);
+		skip = 0U;
+	}
+}
 
 /* Same policy as the other HCI drivers: the advertising reports the host can
  * lose are taken from the discardable pool and dropped when it is empty, so
@@ -85,8 +149,6 @@ static bool hci_ncp_evt_discardable(const uint8_t *data, size_t remaining)
 {
 	const struct bt_hci_evt_hdr *evt = (const void *)data;
 	const struct bt_hci_evt_le_meta_event *meta = (const void *)evt->data;
-	const struct bt_hci_evt_le_ext_advertising_report *report = (const void *)meta->data;
-	uint16_t adv_evt_type;
 
 	if (remaining < sizeof(*evt)) {
 		return false;
@@ -114,7 +176,11 @@ static bool hci_ncp_evt_discardable(const uint8_t *data, size_t remaining)
 	case BT_HCI_EVT_LE_ADVERTISING_REPORT:
 		return true;
 #if defined(CONFIG_BT_EXT_ADV)
-	case BT_HCI_EVT_LE_EXT_ADVERTISING_REPORT:
+	case BT_HCI_EVT_LE_EXT_ADVERTISING_REPORT: {
+		const struct bt_hci_evt_le_ext_advertising_report *report =
+			(const void *)meta->data;
+		uint16_t adv_evt_type;
+
 		if (remaining < sizeof(*report) + sizeof(report->adv_info[0])) {
 			return false;
 		}
@@ -123,6 +189,7 @@ static bool hci_ncp_evt_discardable(const uint8_t *data, size_t remaining)
 		}
 		adv_evt_type = sys_le16_to_cpu(report->adv_info[0].evt_type);
 		return (adv_evt_type & BT_HCI_LE_ADV_EVT_TYPE_LEGACY) != 0;
+	}
 #endif
 	default:
 		return false;
@@ -132,8 +199,12 @@ static bool hci_ncp_evt_discardable(const uint8_t *data, size_t remaining)
 /* Build the host buffer of an event. Returns -ENOMEM when the host has no
  * buffer yet, any other error when the packet must be dropped.
  */
-static int hci_ncp_evt_recv(const uint8_t *data, size_t remaining, struct net_buf **out)
+static int hci_ncp_evt_recv(const sl_cpc_buf_t *chain, struct net_buf **out)
 {
+	/* Past the H4 type */
+	const uint8_t *data = (const uint8_t *)chain->ptr + 1;
+	size_t contiguous = chain->len - 1U;
+	size_t remaining = chain->tot_len - 1U;
 	struct bt_hci_evt_hdr hdr;
 	struct net_buf *buf;
 	bool discardable;
@@ -143,13 +214,12 @@ static int hci_ncp_evt_recv(const uint8_t *data, size_t remaining, struct net_bu
 		return -EBADMSG;
 	}
 
-	discardable = hci_ncp_evt_discardable(data, remaining);
+	discardable = hci_ncp_evt_discardable(data, contiguous);
 	memcpy(&hdr, data, sizeof(hdr));
-	data += sizeof(hdr);
 	remaining -= sizeof(hdr);
 
 	if (remaining != hdr.len) {
-		LOG_ERR("Event payload length mismatch (%u != %u)", remaining, hdr.len);
+		LOG_ERR("Event payload length mismatch (%zu != %u)", remaining, hdr.len);
 		return -EBADMSG;
 	}
 
@@ -168,14 +238,16 @@ static int hci_ncp_evt_recv(const uint8_t *data, size_t remaining, struct net_bu
 		net_buf_unref(buf);
 		return -EMSGSIZE;
 	}
-	net_buf_add_mem(buf, data, remaining);
+	hci_ncp_chain_append(buf, chain, 1U + sizeof(hdr));
 	*out = buf;
 
 	return 0;
 }
 
-static int hci_ncp_acl_recv(const uint8_t *data, size_t remaining, struct net_buf **out)
+static int hci_ncp_acl_recv(const sl_cpc_buf_t *chain, struct net_buf **out)
 {
+	const uint8_t *data = (const uint8_t *)chain->ptr + 1;
+	size_t remaining = chain->tot_len - 1U;
 	struct bt_hci_acl_hdr hdr;
 	struct net_buf *buf;
 
@@ -185,7 +257,6 @@ static int hci_ncp_acl_recv(const uint8_t *data, size_t remaining, struct net_bu
 	}
 
 	memcpy(&hdr, data, sizeof(hdr));
-	data += sizeof(hdr);
 	remaining -= sizeof(hdr);
 
 	if (remaining != sys_le16_to_cpu(hdr.len)) {
@@ -204,7 +275,7 @@ static int hci_ncp_acl_recv(const uint8_t *data, size_t remaining, struct net_bu
 		net_buf_unref(buf);
 		return -EMSGSIZE;
 	}
-	net_buf_add_mem(buf, data, remaining);
+	hci_ncp_chain_append(buf, chain, 1U + sizeof(hdr));
 	*out = buf;
 
 	return 0;
@@ -213,8 +284,10 @@ static int hci_ncp_acl_recv(const uint8_t *data, size_t remaining, struct net_bu
 /* An ISO packet is only worth delivering on time: when the host has no buffer
  * for it, it is dropped rather than held back with the packets behind it.
  */
-static int hci_ncp_iso_recv(const uint8_t *data, size_t remaining, struct net_buf **out)
+static int hci_ncp_iso_recv(const sl_cpc_buf_t *chain, struct net_buf **out)
 {
+	const uint8_t *data = (const uint8_t *)chain->ptr + 1;
+	size_t remaining = chain->tot_len - 1U;
 	struct bt_hci_iso_hdr hdr;
 	struct net_buf *buf;
 
@@ -224,7 +297,6 @@ static int hci_ncp_iso_recv(const uint8_t *data, size_t remaining, struct net_bu
 	}
 
 	memcpy(&hdr, data, sizeof(hdr));
-	data += sizeof(hdr);
 	remaining -= sizeof(hdr);
 
 	if (remaining != bt_iso_hdr_len(sys_le16_to_cpu(hdr.len))) {
@@ -244,7 +316,7 @@ static int hci_ncp_iso_recv(const uint8_t *data, size_t remaining, struct net_bu
 		net_buf_unref(buf);
 		return -EMSGSIZE;
 	}
-	net_buf_add_mem(buf, data, remaining);
+	hci_ncp_chain_append(buf, chain, 1U + sizeof(hdr));
 	*out = buf;
 
 	return 0;
@@ -252,39 +324,35 @@ static int hci_ncp_iso_recv(const uint8_t *data, size_t remaining, struct net_bu
 
 /* Deliver one H4 packet to the host. Returns -ENOMEM when the host has no
  * buffer: the packet must be kept and delivered later. Any other outcome
- * means the CPC buffer can be returned.
+ * means the CPC buffers can be returned.
  */
-static int hci_ncp_deliver(const struct device *dev, const uint8_t *payload, uint16_t len)
+static int hci_ncp_deliver(const struct device *dev, const sl_cpc_buf_t *chain)
 {
+	const uint8_t *payload = chain->ptr;
 	struct net_buf *buf = NULL;
-	uint8_t h4_type;
 	int ret;
 
-	if (len < 1) {
+	if (chain->tot_len < 1U) {
 		LOG_WRN("Empty packet, dropping");
 		return -EBADMSG;
 	}
 
-	h4_type = payload[0];
-	payload++;
-	len--;
-
-	switch (h4_type) {
+	switch (payload[0]) {
 	case BT_HCI_H4_EVT:
-		ret = hci_ncp_evt_recv(payload, len, &buf);
+		ret = hci_ncp_evt_recv(chain, &buf);
 		break;
 	case BT_HCI_H4_ACL:
-		ret = hci_ncp_acl_recv(payload, len, &buf);
+		ret = hci_ncp_acl_recv(chain, &buf);
 		break;
 	case BT_HCI_H4_ISO:
 		if (!IS_ENABLED(CONFIG_BT_ISO)) {
 			LOG_ERR("ISO packet without ISO support");
 			return -EBADMSG;
 		}
-		ret = hci_ncp_iso_recv(payload, len, &buf);
+		ret = hci_ncp_iso_recv(chain, &buf);
 		break;
 	default:
-		LOG_ERR("Unknown HCI packet type %u", h4_type);
+		LOG_ERR("Unknown HCI packet type %u", payload[0]);
 		return -EBADMSG;
 	}
 
@@ -304,6 +372,7 @@ static void hci_ncp_rx_process(const struct device *dev)
 {
 	struct hci_ncp_data *data = dev->data;
 	struct hci_ncp_rx_slot *slot;
+	sl_status_t status;
 	int ret;
 
 	while (true) {
@@ -312,15 +381,18 @@ static void hci_ncp_rx_process(const struct device *dev)
 			return;
 		}
 
-		ret = hci_ncp_deliver(dev, slot->buf.ptr, slot->buf.len);
+		ret = hci_ncp_deliver(dev, &slot->buf);
 		if (ret == -ENOMEM) {
 			/* bt_buf_rx_freed_cb() resumes us, the packet stays pending */
 			return;
 		}
 
 		k_fifo_get(&data->rx_pending, K_NO_WAIT);
-		/* Give the buffer back to CPC */
-		sl_cpc_ep_push_recv_buf(&data->ep, &slot->buf);
+		/* Give the buffers back to CPC, the whole chain at once */
+		status = sl_cpc_ep_push_recv_buf(&data->ep, &slot->buf);
+		if (status != SL_STATUS_OK) {
+			LOG_ERR("%s: cannot return a receive buffer: %d", dev->name, status);
+		}
 	}
 }
 
@@ -334,7 +406,7 @@ static void hci_ncp_rx_work(struct k_work *work)
 /* The host freed a RX buffer, may be in any context */
 static void hci_ncp_rx_freed(enum bt_buf_type type_mask)
 {
-	const struct device *dev = DEVICE_DT_GET(DT_CHOSEN(zephyr_bt_hci));
+	const struct device *dev = DEVICE_DT_INST_GET(0);
 	const struct hci_ncp_config *cfg = dev->config;
 	struct hci_ncp_data *data = dev->data;
 
@@ -378,6 +450,9 @@ static void hci_ncp_ep_event(sl_cpc_ep_t *ep, sl_cpc_ep_event_type_t type,
 	case SL_CPC_EP_EVENT_ERROR:
 		LOG_ERR("%s: endpoint error: %d", dev->name,
 			event->error.status);
+		data->ep_error = event->error.status;
+		/* Fails the connection in progress, if any */
+		k_sem_give(&data->connected);
 		break;
 	default:
 		break;
@@ -389,7 +464,7 @@ static int hci_ncp_send(const struct device *dev, struct net_buf *buf)
 	const struct hci_ncp_config *cfg = dev->config;
 	struct hci_ncp_data *data = dev->data;
 	struct hci_ncp_tx_slot *slot;
-	int status;
+	sl_status_t status;
 	int ret;
 
 	if (!data->opened) {
@@ -398,10 +473,13 @@ static int hci_ncp_send(const struct device *dev, struct net_buf *buf)
 
 	/* The H4 packet type is the first byte of the buffer */
 	if (buf->len < 1 || buf->len > HCI_TX_MTU) {
+		/* Only an ISO packet can be longer than the host buffers */
+		LOG_ERR("%s: packet of %u bytes exceeds the %zu-byte TX buffers, check "
+			"BT_HCI_SILABS_NCP_ISO_TX_SIZE", dev->name, buf->len, (size_t)HCI_TX_MTU);
 		return -EINVAL;
 	}
 
-	ret = k_mem_slab_alloc(cfg->tx_slab, (void **)&slot, K_SECONDS(1));
+	ret = k_mem_slab_alloc(cfg->tx_slab, (void **)&slot, HCI_TX_SLOT_TIMEOUT);
 	if (ret < 0) {
 		LOG_ERR("%s: no TX slot", dev->name);
 		return -ENOMEM;
@@ -423,15 +501,74 @@ static int hci_ncp_send(const struct device *dev, struct net_buf *buf)
 	return 0;
 }
 
+/* Drop the endpoint. The receive buffers it still held are gone with it,
+ * those waiting for the host too: the next open hands them all to CPC again.
+ */
+static void hci_ncp_ep_discard(const struct device *dev)
+{
+	struct hci_ncp_data *data = dev->data;
+
+	sl_cpc_ep_deinit(&data->ep);
+	while (k_fifo_get(&data->rx_pending, K_NO_WAIT) != NULL) {
+	}
+}
+
+/* Finish the teardown of the endpoint once CPC has released it */
+static int hci_ncp_ep_release(const struct device *dev, k_timeout_t timeout)
+{
+	struct hci_ncp_data *data = dev->data;
+
+	if (k_sem_take(&data->closed, timeout) != 0) {
+		return -EBUSY;
+	}
+
+	hci_ncp_ep_discard(dev);
+	data->closing = false;
+
+	return 0;
+}
+
+/* Stop the delivery to the host and close the endpoint. Returns -EBUSY when
+ * CPC has not released the endpoint in time: the next open finishes the
+ * teardown, nothing can be undone at this point.
+ */
+static int hci_ncp_ep_shutdown(const struct device *dev)
+{
+	struct hci_ncp_data *data = dev->data;
+
+	data->opened = false;
+	bt_buf_rx_freed_cb_set(NULL);
+	/* rx_work may be inside bt_hci_recv(): it must not hand its buffers
+	 * back to the endpoint once this one is closed.
+	 */
+	(void)k_work_cancel_sync(&data->rx_work, &(struct k_work_sync){});
+
+	k_sem_reset(&data->closed);
+	data->closing = true;
+	sl_cpc_ep_close(&data->ep);
+
+	return hci_ncp_ep_release(dev, HCI_CLOSE_TIMEOUT);
+}
+
 static int hci_ncp_open(const struct device *dev)
 {
 	const struct hci_ncp_config *cfg = dev->config;
 	struct hci_ncp_data *data = dev->data;
-	int status;
+	sl_status_t status;
+	int ret;
 
 	if (!device_is_ready(cfg->parent)) {
 		LOG_ERR("%s: co-processor not ready", dev->name);
 		return -ENODEV;
+	}
+
+	if (data->closing) {
+		/* The CLOSED event may only be late */
+		ret = hci_ncp_ep_release(dev, HCI_CLOSE_TIMEOUT);
+		if (ret < 0) {
+			LOG_ERR("%s: endpoint not released yet", dev->name);
+			return ret;
+		}
 	}
 
 	status =
@@ -445,32 +582,42 @@ static int hci_ncp_open(const struct device *dev)
 		struct hci_ncp_rx_slot *slot = &data->rx_slots[i];
 
 		sl_cpc_buf_init(&slot->buf, slot->data, sizeof(slot->data));
-		sl_cpc_ep_push_recv_buf(&data->ep, &slot->buf);
+		status = sl_cpc_ep_push_recv_buf(&data->ep, &slot->buf);
+		if (status != SL_STATUS_OK) {
+			LOG_ERR("%s: cannot queue a receive buffer: %d", dev->name, status);
+			sl_cpc_ep_deinit(&data->ep);
+			return -EIO;
+		}
 	}
 
+	/* Deliver from now on: the co-processor may talk before the connection
+	 * is reported here.
+	 */
+	data->opened = true;
+	data->ep_error = SL_STATUS_OK;
 	bt_buf_rx_freed_cb_set(hci_ncp_rx_freed);
-
 	k_sem_reset(&data->connected);
 	status = sl_cpc_ep_connect(&data->ep, mfd_silabs_ncp_cpc_bus(cfg->parent));
 	if (status) {
 		LOG_ERR("%s: endpoint connect failed: %d", dev->name, status);
+		data->opened = false;
 		bt_buf_rx_freed_cb_set(NULL);
-		sl_cpc_ep_deinit(&data->ep);
+		(void)k_work_cancel_sync(&data->rx_work, &(struct k_work_sync){});
+		hci_ncp_ep_discard(dev);
 		return -EIO;
 	}
 
 	if (k_sem_take(&data->connected, HCI_CONNECT_TIMEOUT)) {
 		LOG_ERR("%s: endpoint connection timed out", dev->name);
-		bt_buf_rx_freed_cb_set(NULL);
-		k_sem_reset(&data->closed);
-		sl_cpc_ep_close(&data->ep);
-		if (!k_sem_take(&data->closed, HCI_CONNECT_TIMEOUT)) {
-			sl_cpc_ep_deinit(&data->ep);
-		}
+		(void)hci_ncp_ep_shutdown(dev);
 		return -ETIMEDOUT;
 	}
+	if (data->ep_error != SL_STATUS_OK) {
+		LOG_ERR("%s: endpoint connection failed: %d", dev->name, data->ep_error);
+		(void)hci_ncp_ep_shutdown(dev);
+		return -EIO;
+	}
 
-	data->opened = true;
 	LOG_INF("%s: HCI endpoint %u connected", dev->name, HCI_NCP_EP_ID);
 
 	return 0;
@@ -484,18 +631,8 @@ static int hci_ncp_close(const struct device *dev)
 		return 0;
 	}
 
-	data->opened = false;
-	bt_buf_rx_freed_cb_set(NULL);
-	k_work_cancel(&data->rx_work);
-	k_sem_reset(&data->closed);
-	sl_cpc_ep_close(&data->ep);
-	if (k_sem_take(&data->closed, HCI_CONNECT_TIMEOUT)) {
-		LOG_WRN("%s: endpoint close timed out", dev->name);
-		return -ETIMEDOUT;
-	}
-	sl_cpc_ep_deinit(&data->ep);
-	/* The packets still pending are gone with the endpoint */
-	while (k_fifo_get(&data->rx_pending, K_NO_WAIT)) {
+	if (hci_ncp_ep_shutdown(dev) < 0) {
+		LOG_WRN("%s: endpoint not released yet, the next open waits for it", dev->name);
 	}
 
 	return 0;
@@ -520,9 +657,8 @@ static DEVICE_API(bt_hci, hci_ncp_api) = {
 	.send = hci_ncp_send,
 };
 
+/* hci_ncp_rx_freed() has no device argument */
 BUILD_ASSERT(DT_NUM_INST_STATUS_OKAY(DT_DRV_COMPAT) <= 1, "A single HCI controller is supported");
-BUILD_ASSERT(DT_SAME_NODE(DT_CHOSEN(zephyr_bt_hci), DT_DRV_INST(0)),
-	     "The silabs,ncp-hci node must be the chosen zephyr,bt-hci");
 
 #define HCI_NCP_DEFINE(inst)                                                                       \
 	K_MEM_SLAB_DEFINE_STATIC(hci_ncp_tx_slab_##inst, sizeof(struct hci_ncp_tx_slot),           \
