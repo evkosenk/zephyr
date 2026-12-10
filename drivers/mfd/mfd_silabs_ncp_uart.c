@@ -104,7 +104,7 @@ struct ncp_uart_data {
 
 static inline struct ncp_uart_data *ncp_uart_data_from_bus(sl_cpc_bus_t *bus)
 {
-	return CONTAINER_OF(bus, struct ncp_uart_data, common.cpc_bus);
+	return CONTAINER_OF(bus, struct ncp_uart_data, common.mfd.cpc_bus);
 }
 
 static void ncp_uart_callback(const struct device *uart, struct uart_event *evt, void *user_data)
@@ -117,11 +117,13 @@ static void ncp_uart_callback(const struct device *uart, struct uart_event *evt,
 	switch (evt->type) {
 	case UART_TX_DONE:
 		atomic_set_bit(&data->events, NCP_UART_EVENT_TX_DONE);
-		(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work, K_NO_WAIT);
+		(void)k_work_reschedule_for_queue(&data->common.mfd.wq, &data->common.work,
+						  K_NO_WAIT);
 		break;
 	case UART_TX_ABORTED:
 		atomic_set_bit(&data->events, NCP_UART_EVENT_TX_ABORTED);
-		(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work, K_NO_WAIT);
+		(void)k_work_reschedule_for_queue(&data->common.mfd.wq, &data->common.work,
+						  K_NO_WAIT);
 		break;
 	case UART_RX_BUF_REQUEST:
 		for (size_t i = 0; i < ARRAY_SIZE(cfg->rx_bufs); i++) {
@@ -154,11 +156,13 @@ static void ncp_uart_callback(const struct device *uart, struct uart_event *evt,
 				 evt->data.rx.len) < evt->data.rx.len) {
 			atomic_set_bit(&data->events, NCP_UART_EVENT_RX_OVERRUN);
 		}
-		(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work, K_NO_WAIT);
+		(void)k_work_reschedule_for_queue(&data->common.mfd.wq, &data->common.work,
+						  K_NO_WAIT);
 		break;
 	case UART_RX_DISABLED:
 		atomic_set_bit(&data->events, NCP_UART_EVENT_RX_DISABLED);
-		(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work, K_NO_WAIT);
+		(void)k_work_reschedule_for_queue(&data->common.mfd.wq, &data->common.work,
+						  K_NO_WAIT);
 		break;
 	case UART_RX_STOPPED:
 		LOG_WRN("%s: reception error: %d", dev->name, evt->data.rx_stop.reason);
@@ -216,7 +220,7 @@ static void ncp_uart_rx_deliver(struct ncp_uart_data *data)
 	irq_unlock(key);
 	data->rx_frame = NULL;
 	data->rx_state = NCP_UART_RX_HEADER;
-	sli_cpc_bus_notify_rx_data_from_drv(&data->common.cpc_bus);
+	sli_cpc_bus_notify_rx_data_from_drv(&data->common.mfd.cpc_bus);
 }
 
 /* Look for a header block at the head of the ring buffer. Returns true when
@@ -265,7 +269,7 @@ static bool ncp_uart_rx_header(const struct device *dev)
 	payload_len = sli_cpc_header_get_payload_size(hdr);
 
 	/* Bind the endpoint and allocate the payload chain */
-	status = sli_cpc_alloc_rx_payload(&data->common.cpc_bus, frame);
+	status = sli_cpc_alloc_rx_payload(&data->common.mfd.cpc_bus, frame);
 	if (status) {
 		LOG_WRN("%s: cannot allocate RX payload: %d", dev->name, status);
 		ncp_drop_rx_frame(frame);
@@ -414,7 +418,7 @@ static void ncp_uart_tx_complete(const struct device *dev)
 	sli_cpc_frame_list_push_back(&data->common.tx_done, data->tx_frame);
 	irq_unlock(key);
 	data->tx_frame = NULL;
-	sli_cpc_bus_notify_tx_data_by_drv(&data->common.cpc_bus, &data->common.tx_done);
+	sli_cpc_bus_notify_tx_data_by_drv(&data->common.mfd.cpc_bus, &data->common.tx_done);
 }
 
 /* Put the next frame on the wire, if none is in flight */
@@ -468,7 +472,7 @@ static void ncp_uart_tx(const struct device *dev)
 		key = irq_lock();
 		sli_cpc_frame_list_push_front(&data->common.tx_queue, frame);
 		irq_unlock(key);
-		(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work,
+		(void)k_work_reschedule_for_queue(&data->common.mfd.wq, &data->common.work,
 						  NCP_UART_RETRY_DELAY);
 	}
 }
@@ -492,7 +496,7 @@ static void ncp_uart_work_handler(struct k_work *work)
 		return;
 	}
 	if (active && !data->rx_enabled && ncp_uart_rx_enable(dev) < 0) {
-		(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work,
+		(void)k_work_reschedule_for_queue(&data->common.mfd.wq, &data->common.work,
 						  NCP_UART_RETRY_DELAY);
 	}
 	if (atomic_test_and_clear_bit(&data->events, NCP_UART_EVENT_RX_OVERRUN)) {
@@ -566,7 +570,7 @@ static sl_status_t ncp_uart_drv_start_rx(sl_cpc_bus_t *bus)
 	}
 	data->common.running = true;
 	/* The co-processor may already have something to say */
-	(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work, K_NO_WAIT);
+	(void)k_work_reschedule_for_queue(&data->common.mfd.wq, &data->common.work, K_NO_WAIT);
 
 	return SL_STATUS_OK;
 }
@@ -612,7 +616,7 @@ static uint32_t ncp_uart_drv_write(sl_cpc_bus_t *bus, sli_cpc_frame_list_t *fram
 	irq_unlock(key);
 
 	LOG_DBG("%s: %u frame(s) from the core", data->common.dev->name, count);
-	(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work, K_NO_WAIT);
+	(void)k_work_reschedule_for_queue(&data->common.mfd.wq, &data->common.work, K_NO_WAIT);
 
 	return count;
 }
@@ -657,19 +661,19 @@ static int ncp_uart_init(const struct device *dev)
 	ret = uart_callback_set(cfg->uart, ncp_uart_callback, (void *)dev);
 	if (ret < 0) {
 		LOG_ERR("%s: asynchronous UART API not available: %d", dev->name, ret);
-		return ret;
+		goto err_bus;
 	}
 
 	if (cfg->reset.port) {
 		ret = gpio_pin_configure_dt(&cfg->reset, GPIO_OUTPUT_INACTIVE);
 		if (ret < 0) {
-			return ret;
+			goto err_bus;
 		}
 	}
 
 	ret = ncp_wake_hold(&cfg->wake);
 	if (ret < 0) {
-		return ret;
+		goto err_bus;
 	}
 
 	/* Listen before the reset so the first frame of the co-processor is not
@@ -677,7 +681,7 @@ static int ncp_uart_init(const struct device *dev)
 	 */
 	ret = ncp_uart_rx_enable(dev);
 	if (ret < 0) {
-		return ret;
+		goto err_wake;
 	}
 
 	if (cfg->reset.port) {
@@ -695,13 +699,17 @@ static int ncp_uart_init(const struct device *dev)
 
 	ret = ncp_bus_start(&data->common, &ncp_uart_drv_ops, &cfg->wake);
 	if (ret < 0) {
-		goto err_rx;
+		(void)uart_rx_disable(cfg->uart);
 	}
 
-	return 0;
+	return ret;
 
 err_rx:
 	(void)uart_rx_disable(cfg->uart);
+err_wake:
+	ncp_wake_release(&cfg->wake);
+err_bus:
+	ncp_bus_init_release(&data->common);
 	return ret;
 }
 

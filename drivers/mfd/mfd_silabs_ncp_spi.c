@@ -106,7 +106,7 @@ struct ncp_spi_data {
 
 static inline struct ncp_spi_data *ncp_spi_data_from_bus(sl_cpc_bus_t *bus)
 {
-	return CONTAINER_OF(bus, struct ncp_spi_data, common.cpc_bus);
+	return CONTAINER_OF(bus, struct ncp_spi_data, common.mfd.cpc_bus);
 }
 
 static void ncp_spi_irq_handler(const struct device *port, struct gpio_callback *cb,
@@ -117,7 +117,7 @@ static void ncp_spi_irq_handler(const struct device *port, struct gpio_callback 
 	ARG_UNUSED(port);
 	ARG_UNUSED(pins);
 
-	(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work, K_NO_WAIT);
+	(void)k_work_reschedule_for_queue(&data->common.mfd.wq, &data->common.work, K_NO_WAIT);
 }
 
 static void ncp_spi_xfer_cb(const struct device *spi, int result, void *user_data)
@@ -129,7 +129,7 @@ static void ncp_spi_xfer_cb(const struct device *spi, int result, void *user_dat
 
 	data->xfer_result = result;
 	atomic_set(&data->xfer_done, 1);
-	(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work, K_NO_WAIT);
+	(void)k_work_reschedule_for_queue(&data->common.mfd.wq, &data->common.work, K_NO_WAIT);
 }
 
 static int ncp_spi_xfer_start(const struct device *dev)
@@ -226,7 +226,7 @@ static void ncp_spi_abort(const struct device *dev)
 	data->tx = NULL;
 	data->rx = NULL;
 	data->state = NCP_SPI_IDLE;
-	(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work,
+	(void)k_work_reschedule_for_queue(&data->common.mfd.wq, &data->common.work,
 					  NCP_SPI_RETRY_DELAY);
 }
 
@@ -303,7 +303,7 @@ static void ncp_spi_header_done(const struct device *dev)
 	data->rx_len = sli_cpc_header_get_payload_size(&rx->hdr);
 
 	/* Bind the endpoint and allocate the payload chain */
-	status = sli_cpc_alloc_rx_payload(&data->common.cpc_bus, rx);
+	status = sli_cpc_alloc_rx_payload(&data->common.mfd.cpc_bus, rx);
 	if (status) {
 		LOG_WRN("%s: cannot allocate RX payload: %d", dev->name, status);
 		data->rx_dropped = true;
@@ -380,7 +380,7 @@ static void ncp_spi_start_payload(const struct device *dev)
 static void ncp_spi_payload_done(const struct device *dev)
 {
 	struct ncp_spi_data *data = dev->data;
-	sl_cpc_bus_t *bus = &data->common.cpc_bus;
+	sl_cpc_bus_t *bus = &data->common.mfd.cpc_bus;
 	sl_cpc_frame_t *tx = data->tx;
 	sl_cpc_frame_t *rx = data->rx;
 	unsigned int key;
@@ -454,7 +454,7 @@ static void ncp_spi_work_handler(struct k_work *work)
 				LOG_WRN("%s: still waiting for the co-processor", dev->name);
 				data->irq_wait_start = k_uptime_get();
 			}
-			(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work,
+			(void)k_work_reschedule_for_queue(&data->common.mfd.wq, &data->common.work,
 							  NCP_SPI_IRQ_TIMEOUT);
 			break;
 		}
@@ -472,7 +472,8 @@ static void ncp_spi_work_handler(struct k_work *work)
 		}
 		ncp_spi_payload_done(dev);
 		/* Look for the next transaction */
-		(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work, K_NO_WAIT);
+		(void)k_work_reschedule_for_queue(&data->common.mfd.wq, &data->common.work,
+						  K_NO_WAIT);
 		break;
 	default:
 		__ASSERT(false, "%s: invalid state %d", dev->name, data->state);
@@ -536,7 +537,7 @@ static sl_status_t ncp_spi_drv_start_rx(sl_cpc_bus_t *bus)
 	}
 
 	data->common.running = true;
-	(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work, K_NO_WAIT);
+	(void)k_work_reschedule_for_queue(&data->common.mfd.wq, &data->common.work, K_NO_WAIT);
 
 	return SL_STATUS_OK;
 }
@@ -589,7 +590,7 @@ static uint32_t ncp_spi_drv_write(sl_cpc_bus_t *bus, sli_cpc_frame_list_t *frame
 	sli_cpc_frame_list_extend(&data->common.tx_queue, frames);
 	irq_unlock(key);
 
-	(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work, K_NO_WAIT);
+	(void)k_work_reschedule_for_queue(&data->common.mfd.wq, &data->common.work, K_NO_WAIT);
 
 	return count;
 }
@@ -673,32 +674,42 @@ static int ncp_spi_init(const struct device *dev)
 	if (cfg->reset.port) {
 		ret = gpio_pin_configure_dt(&cfg->reset, GPIO_OUTPUT_ACTIVE);
 		if (ret < 0) {
-			return ret;
+			goto err_bus;
 		}
 		k_sleep(K_MSEC(10));
 		ret = gpio_pin_set_dt(&cfg->reset, 0);
 		if (ret < 0) {
-			return ret;
+			goto err_bus;
 		}
 		k_sleep(K_MSEC(100));
 	}
 
 	ret = ncp_wake_hold(&cfg->wake);
 	if (ret < 0) {
-		return ret;
+		goto err_bus;
 	}
 
 	ret = gpio_pin_configure_dt(&cfg->irq, GPIO_INPUT);
 	if (ret < 0) {
-		return ret;
+		goto err_wake;
 	}
 	gpio_init_callback(&data->irq_cb, ncp_spi_irq_handler, BIT(cfg->irq.pin));
 	ret = gpio_add_callback(cfg->irq.port, &data->irq_cb);
 	if (ret < 0) {
-		return ret;
+		goto err_wake;
 	}
 
-	return ncp_bus_start(&data->common, &ncp_spi_drv_ops, &cfg->wake);
+	ret = ncp_bus_start(&data->common, &ncp_spi_drv_ops, &cfg->wake);
+	if (ret < 0) {
+		(void)gpio_remove_callback(cfg->irq.port, &data->irq_cb);
+	}
+	return ret;
+
+err_wake:
+	ncp_wake_release(&cfg->wake);
+err_bus:
+	ncp_bus_init_release(&data->common);
+	return ret;
 }
 
 #define NCP_SPI_DEFINE(inst)                                                                       \

@@ -91,7 +91,7 @@ struct ncp_sdio_data {
 
 static inline struct ncp_sdio_data *ncp_sdio_data_from_bus(sl_cpc_bus_t *bus)
 {
-	return CONTAINER_OF(bus, struct ncp_sdio_data, common.cpc_bus);
+	return CONTAINER_OF(bus, struct ncp_sdio_data, common.mfd.cpc_bus);
 }
 
 static void ncp_sdio_card_int(const struct device *sdhc, int reason, const void *user_data)
@@ -103,7 +103,8 @@ static void ncp_sdio_card_int(const struct device *sdhc, int reason, const void 
 
 	if (reason == SDHC_INT_SDIO) {
 		atomic_set(&data->card_int_pending, 1);
-		(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work, K_NO_WAIT);
+		(void)k_work_reschedule_for_queue(&data->common.mfd.wq, &data->common.work,
+						  K_NO_WAIT);
 	}
 }
 
@@ -152,7 +153,7 @@ static void ncp_sdio_rx_parse(const struct device *dev, size_t xfer_len)
 	}
 
 	/* Bind the endpoint and allocate the payload chain */
-	status = sli_cpc_alloc_rx_payload(&data->common.cpc_bus, frame);
+	status = sli_cpc_alloc_rx_payload(&data->common.mfd.cpc_bus, frame);
 	if (status) {
 		LOG_WRN("%s: cannot allocate RX payload: %d", dev->name, status);
 		ncp_drop_rx_frame(frame);
@@ -167,7 +168,7 @@ static void ncp_sdio_rx_parse(const struct device *dev, size_t xfer_len)
 	key = irq_lock();
 	sli_cpc_frame_list_push_back(&data->common.rx_pending, frame);
 	irq_unlock(key);
-	sli_cpc_bus_notify_rx_data_from_drv(&data->common.cpc_bus);
+	sli_cpc_bus_notify_rx_data_from_drv(&data->common.mfd.cpc_bus);
 
 	return;
 
@@ -282,7 +283,7 @@ static bool ncp_sdio_tx(const struct device *dev)
 		key = irq_lock();
 		sli_cpc_frame_list_push_front(&data->common.tx_queue, frame);
 		irq_unlock(key);
-		(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work,
+		(void)k_work_reschedule_for_queue(&data->common.mfd.wq, &data->common.work,
 						  NCP_SDIO_RETRY_DELAY);
 		return false;
 	}
@@ -290,7 +291,7 @@ static bool ncp_sdio_tx(const struct device *dev)
 	key = irq_lock();
 	sli_cpc_frame_list_push_back(&data->common.tx_done, frame);
 	irq_unlock(key);
-	sli_cpc_bus_notify_tx_data_by_drv(&data->common.cpc_bus, &data->common.tx_done);
+	sli_cpc_bus_notify_tx_data_by_drv(&data->common.mfd.cpc_bus, &data->common.tx_done);
 
 	return true;
 }
@@ -324,7 +325,7 @@ static void ncp_sdio_work_handler(struct k_work *work)
 					}
 				}
 			} else {
-				(void)k_work_reschedule_for_queue(&data->common.wq,
+				(void)k_work_reschedule_for_queue(&data->common.mfd.wq,
 								  &data->common.work,
 								  NCP_SDIO_RETRY_DELAY);
 			}
@@ -333,7 +334,7 @@ static void ncp_sdio_work_handler(struct k_work *work)
 	} while (sent);
 
 	if (data->polling) {
-		(void)k_work_schedule_for_queue(&data->common.wq, &data->common.work,
+		(void)k_work_schedule_for_queue(&data->common.mfd.wq, &data->common.work,
 						NCP_SDIO_POLL_INTERVAL);
 	}
 }
@@ -343,14 +344,15 @@ static void ncp_sdio_bus_resume(const struct device *dev)
 	struct ncp_sdio_data *data = dev->data;
 	int ret;
 
+	/* Enabling the level interrupt reports a card that is already ready.
+	 * Host wake alone does not mean the co-processor's SDIO block is restored.
+	 */
 	if (!data->polling) {
 		ret = ncp_sdio_enable_card_int(dev);
 		if (ret < 0) {
 			LOG_ERR("%s: cannot enable card interrupt: %d", dev->name, ret);
 		}
 	}
-	/* The card may have raised its interrupt while the host slept */
-	(void)atomic_set(&data->card_int_pending, 1);
 }
 
 static int ncp_sdio_bus_suspend(const struct device *dev)
@@ -471,13 +473,15 @@ static sl_status_t ncp_sdio_drv_start_rx(sl_cpc_bus_t *bus)
 {
 	struct ncp_sdio_data *data = ncp_sdio_data_from_bus(bus);
 	const struct device *dev = data->common.dev;
+	const struct ncp_sdio_config *cfg = dev->config;
 	int ret;
 
-	ncp_refill_rx(&data->common);
-
-	data->common.running = true;
 	ret = ncp_sdio_enable_card_int(dev);
 	if (ret == -ENOSYS) {
+		if (cfg->wake.gpio.port != NULL) {
+			LOG_ERR("%s: sleeping co-processor requires a card interrupt", dev->name);
+			return SL_STATUS_NOT_SUPPORTED;
+		}
 		LOG_WRN("%s: no card interrupt, polling every %d ms", dev->name,
 			CONFIG_MFD_SILABS_NCP_SDIO_POLL_INTERVAL_MS);
 		data->polling = true;
@@ -488,9 +492,10 @@ static sl_status_t ncp_sdio_drv_start_rx(sl_cpc_bus_t *bus)
 		return SL_STATUS_FAIL;
 	}
 
-	/* The card may already have something to say */
-	atomic_set(&data->card_int_pending, 1);
-	(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work, K_NO_WAIT);
+	ncp_refill_rx(&data->common);
+	data->common.running = true;
+	/* Read only after a card interrupt, or poll an always-awake peer. */
+	(void)k_work_reschedule_for_queue(&data->common.mfd.wq, &data->common.work, K_NO_WAIT);
 
 	return SL_STATUS_OK;
 }
@@ -534,7 +539,7 @@ static uint32_t ncp_sdio_drv_write(sl_cpc_bus_t *bus, sli_cpc_frame_list_t *fram
 	sli_cpc_frame_list_extend(&data->common.tx_queue, frames);
 	irq_unlock(key);
 
-	(void)k_work_reschedule_for_queue(&data->common.wq, &data->common.work, K_NO_WAIT);
+	(void)k_work_reschedule_for_queue(&data->common.mfd.wq, &data->common.work, K_NO_WAIT);
 
 	return count;
 }
@@ -603,21 +608,27 @@ static int ncp_sdio_init(const struct device *dev)
 	if (cfg->reset.port) {
 		ret = gpio_pin_configure_dt(&cfg->reset, GPIO_OUTPUT_INACTIVE);
 		if (ret < 0) {
-			return ret;
+			goto err_bus;
 		}
 	}
 
 	ret = ncp_wake_hold(&cfg->wake);
 	if (ret < 0) {
-		return ret;
+		goto err_bus;
 	}
 
 	ret = ncp_sdio_card_init(dev);
 	if (ret < 0) {
-		return ret;
+		goto err_wake;
 	}
 
 	return ncp_bus_start(&data->common, &ncp_sdio_drv_ops, &cfg->wake);
+
+err_wake:
+	ncp_wake_release(&cfg->wake);
+err_bus:
+	ncp_bus_init_release(&data->common);
+	return ret;
 }
 
 #define NCP_SDIO_DEFINE(inst)                                                                      \

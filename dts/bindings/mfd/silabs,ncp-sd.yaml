@@ -37,6 +37,8 @@ properties:
       physical level: the host drives it low before it transmits and high
       when it has nothing left to transmit, which lets the co-processor
       sleep. The co-processor is kept awake during the initialization.
+      The host controller must support SDIO card interrupts; polling cannot
+      safely access a co-processor whose SDIO block may be powered down.
 
   wake-delay-us:
     type: int
