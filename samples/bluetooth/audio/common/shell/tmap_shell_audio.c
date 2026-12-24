@@ -40,13 +40,7 @@ static const struct bt_audio_codec_cap sink_cap = BT_AUDIO_CODEC_CAP_LC3(
 	AUDIO_CAPTURE_MAX_OCTETS, 1U, SINK_CONTEXTS);
 
 static const struct bt_audio_codec_cap source_cap =
-	BT_AUDIO_CODEC_CAP_LC3(BT_AUDIO_CODEC_CAP_FREQ_32KHZ, BT_AUDIO_CODEC_CAP_DURATION_10,
-			       BT_AUDIO_CODEC_CAP_CHAN_COUNT_SUPPORT(1U), 30U,
-			       AUDIO_CAPTURE_MAX_OCTETS, 1U, SOURCE_CONTEXTS);
-
-static const struct bt_bap_qos_cfg_pref tmap_qos_pref =
-	BT_BAP_QOS_CFG_PREF(true, BT_GAP_LE_PHY_2M, 2U, 10U,
-			    20000U, 40000U, 20000U, 40000U);
+	SAMPLE_BT_AUDIO_CAPTURE_CAP(SOURCE_CONTEXTS);
 
 static void audio_lock_take(void)
 {
@@ -129,7 +123,7 @@ static int stream_config(struct bt_bap_stream *stream, enum bt_audio_dir dir,
 		err = -EBUSY;
 	} else {
 		err = dir == BT_AUDIO_DIR_SINK ? sink_config(cfg, &pcm)
-					       : audio_capture_configure(cfg);
+					       : sample_bt_audio_capture_configure(cfg);
 		if (err == 0) {
 			slot->pcm = pcm;
 			slot->sdu_size = dir == BT_AUDIO_DIR_SINK
@@ -194,7 +188,7 @@ static int stream_start(struct bt_bap_stream *stream)
 			if (slot == &sink) {
 				err = sample_bt_audio_playback_start(&slot->pcm);
 			} else {
-				audio_capture_start(stream);
+				sample_bt_audio_capture_start(stream);
 			}
 			slot->running = err == 0;
 		}
@@ -212,7 +206,7 @@ static void stop_stream(struct audio_stream *slot)
 	if (slot == &sink) {
 		sample_bt_audio_playback_stop();
 	} else {
-		audio_capture_stop(slot->stream);
+		sample_bt_audio_capture_stop(slot->stream);
 	}
 	slot->running = false;
 }
@@ -270,7 +264,7 @@ static int board_audio_init(void)
 			playback_ready = err == 0;
 		}
 		if (err == 0) {
-			err = audio_capture_init();
+			err = sample_bt_audio_capture_init();
 			ready = err == 0;
 		}
 	}
@@ -281,7 +275,8 @@ static int board_audio_init(void)
 static const struct bt_shell_audio_ops audio_ops = {
 	.sink_cap = &sink_cap,
 	.source_cap = &source_cap,
-	.qos_pref = &tmap_qos_pref,
+	.qos_pref = BT_BAP_QOS_CFG_PREF(true, BT_GAP_LE_PHY_2M, 2U, 10U, 20000U, 40000U,
+					20000U, 40000U),
 	.sink_contexts = SINK_CONTEXTS,
 	.source_contexts = SOURCE_CONTEXTS,
 	.init = board_audio_init,
@@ -290,6 +285,7 @@ static const struct bt_shell_audio_ops audio_ops = {
 	.start = stream_start,
 	.stop = stream_stop,
 	.release = stream_release,
+	.sent = sample_bt_audio_capture_sent,
 	.recv = stream_recv,
 	.volume_changed = volume_changed,
 };

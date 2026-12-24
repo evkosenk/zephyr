@@ -37,13 +37,13 @@ int sample_bt_audio_playback_init(void)
 	return 0;
 }
 
-int audio_capture_init(void)
+int sample_bt_audio_capture_init(void)
 {
 	capture_init_count++;
 	return 0;
 }
 
-int audio_capture_configure(const struct bt_audio_codec_cfg *cfg)
+int sample_bt_audio_capture_configure(const struct bt_audio_codec_cfg *cfg)
 {
 	ARG_UNUSED(cfg);
 	return capture_config_error;
@@ -56,7 +56,7 @@ int sample_bt_audio_playback_start(const struct sample_bt_audio_pcm_cfg *cfg)
 	return start_error;
 }
 
-void audio_capture_start(struct bt_bap_stream *stream)
+void sample_bt_audio_capture_start(struct bt_bap_stream *stream)
 {
 	zassert_not_null(stream);
 	capture_start_count++;
@@ -67,7 +67,12 @@ void sample_bt_audio_playback_stop(void)
 	playback_stop_count++;
 }
 
-void audio_capture_stop(struct bt_bap_stream *stream)
+void sample_bt_audio_capture_sent(struct bt_bap_stream *stream)
+{
+	zassert_not_null(stream);
+}
+
+void sample_bt_audio_capture_stop(struct bt_bap_stream *stream)
 {
 	zassert_not_null(stream);
 	capture_stop_count++;
@@ -148,6 +153,7 @@ ZTEST(shell_backend, test_duplex_and_restart)
 	zassert_ok(ops->start(&source));
 	zassert_ok(ops->start(&source));
 	zassert_equal(capture_start_count, source_starts + 1U);
+	ops->sent(&source);
 	zassert_equal(ops->config(&sink, BT_AUDIO_DIR_SINK, &cfg), -EBUSY);
 	ops->stop(&sink);
 	zassert_equal(capture_stop_count, source_stops);

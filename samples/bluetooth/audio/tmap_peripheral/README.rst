@@ -87,8 +87,8 @@ in :file:`prj.conf`.
 
 When the peer adjusts volume through the Volume Control Service (VCS), the
 sample maps the 0..255 VCS volume linearly onto the codec output volume and
-applies mute. VCS volume zero also mutes the output. Codec volume registers are
-device-specific, so set ``CONFIG_SAMPLE_BT_AUDIO_PLAYBACK_CODEC_VOL_MIN`` and
+applies mute independently. Codec volume registers are device-specific, so set
+``CONFIG_SAMPLE_BT_AUDIO_PLAYBACK_CODEC_VOL_MIN`` and
 ``CONFIG_SAMPLE_BT_AUDIO_PLAYBACK_CODEC_VOL_MAX`` to your codec's range in the
 board :file:`.conf` (for example ``91`` and ``121`` for WM8962 headphone gain).
 
@@ -107,9 +107,13 @@ Enable the ``liblc3`` west module and build::
 Revision B is the default. The board provides both ``i2s-codec-rx`` and
 ``i2s-codec-tx`` aliases; no sample audio overlay is needed.
 
-Nonzero VCS volume maps to the WM8962 headphone gain range from -30 dB to 0 dB.
+VCS volume maps to the WM8962 headphone gain range from -30 dB to 0 dB.
 The default VCS volume of 100 maps to register value 102 (-19 dB). Volume zero
-and the VCS mute state silence the output without stopping microphone capture.
+selects minimum gain. VCS mute silences playback without stopping capture.
+The headphone PGA uses 1 dB steps: register values 91 and 121 select -30 dB and
+0 dB, respectively. See Table 73, "Headphone PGA and Speaker PGA Volume Range",
+on page 121 of the `WM8962 datasheet, Rev 4.3
+<https://statics.cirrus.com/pubs/proDatasheet/WM8962_v4.3.pdf>`_.
 
 An external Bluetooth controller can be selected using a controller snippet or an
 additional devicetree overlay. It must set ``zephyr,bt-hci`` to the external HCI device,
@@ -119,9 +123,14 @@ The audio configuration does not depend on the controller vendor or HCI transpor
 The codec supplies the bit and frame clocks. Both I2S directions use 48 kHz stereo PCM,
 including when only the microphone source is streaming. Incoming mono LC3 is duplicated
 to both headphone channels; stereo is played directly. Playback accepts 16, 32, and 48 kHz
-LC3 with 10 ms frames and upsamples lower rates to 48 kHz without changing the capture clocks.
-The microphone source accepts 32 kHz mono LC3 with 10 ms frames. Both directions support
-one frame block per SDU and 30 to 155 octets per LC3 frame.
+LC3. With capture enabled, playback uses 10 ms frames and upsamples lower rates to 48 kHz
+without changing the capture clocks. Playback alone also supports 7.5 ms frames.
+The microphone source accepts 8, 16, 24, 32, and 48 kHz mono LC3. ``liblc3`` converts
+between the local PCM rate and each negotiated LC3 rate independently. For example,
+16 kHz microphone audio can coexist with 32 kHz playback.
+
+The bidirectional configuration advertises 10 ms frames and one frame block per SDU.
+Each LC3 frame can contain 30 to 155 octets.
 
 Microphone input
 ================
@@ -131,16 +140,26 @@ With the WM8962 driver's default routing, these samples occupy the right I2S slo
 The sample encodes that input as a mono LC3 stream; the slot describes the local
 codec transport, not the Bluetooth stream's left/right location.
 
+The I2S reader queues up to 40 ms of mono PCM and returns each DMA block immediately.
+After collecting 20 ms of audio, a separate thread encodes and sends the first two SDUs.
+It uses BAP ``sent`` callbacks to track up to three outstanding SDUs. The third slot is
+reserved for captured audio. If fewer than two SDUs are outstanding and no PCM is
+available, the transmitter sends an empty SDU. A full queue discards the oldest frame
+to bound latency.
+Stopping the stream discards queued audio.
+
 J101 provides headphone output and plug detection, but has no microphone input
 connection. A wired headset can be used for playback; its microphone cannot be
 captured through J101.
 
-Disable ``CONFIG_SAMPLE_TMAP_AUDIO_CAPTURE`` and
-``CONFIG_SAMPLE_BT_AUDIO_PLAYBACK_FULL_DUPLEX`` for playback without capture.
+The Call Terminal role enables the microphone option. Disable
+``CONFIG_SAMPLE_BT_AUDIO_CAPTURE`` for playback without capture or
+``CONFIG_SAMPLE_BT_AUDIO_PLAYBACK`` for capture without local playback.
 The automatic call/media control demo is disabled so the peer controls streaming.
 
 The codec is configured once at boot and capture continues between connections,
 discarding PCM when no source stream is active. Playback start, stop, and codec
-reconfiguration do not reprogram the shared audio interface.
+reconfiguration do not reprogram the shared audio interface. The I2S backend rejects changes
+to the shared PCM format while capture is enabled.
 
 See :zephyr:code-sample-category:`bluetooth` samples for details.

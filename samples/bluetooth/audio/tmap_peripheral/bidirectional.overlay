@@ -2,7 +2,7 @@
  * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
  * SPDX-License-Identifier: Apache-2.0
  *
- * Build-only wiring for the shared-peripheral capture and playback paths.
+ * Build-only wiring for bidirectional audio.
  */
 
 / {

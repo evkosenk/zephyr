@@ -164,6 +164,8 @@ tests:
   bluetooth.audio.shell.a2dp_board_audio:
     platform_allow:
       - mimxrt1170_evk@B/mimxrt1176/cm7
+    platform_exclude:
+      - native_sim
     integration_platforms:
       - mimxrt1170_evk@B/mimxrt1176/cm7
     extra_conf_files:

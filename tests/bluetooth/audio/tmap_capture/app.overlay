@@ -5,7 +5,7 @@
 
 / {
 	aliases {
-		i2s-codec-tx = &i2s_rx0;
 		i2s-codec-rx = &i2s_rx0;
+		i2s-codec-tx = &i2s_rx0;
 	};
 };

@@ -17,12 +17,6 @@ menuconfig SAMPLE_BT_AUDIO_PLAYBACK
 
 if SAMPLE_BT_AUDIO_PLAYBACK
 
-config SAMPLE_BT_AUDIO_PLAYBACK_48KHZ
-	bool "Use a fixed 48 kHz PCM sample rate"
-	help
-	  Upsample 16 and 32 kHz LC3 streams to 48 kHz. This keeps the codec
-	  clocks unchanged when playback shares its audio interface with capture.
-
 choice SAMPLE_BT_AUDIO_PLAYBACK_SINK
 	prompt "LE Audio playback PCM output backend"
 	default SAMPLE_BT_AUDIO_PLAYBACK_SINK_I2S
@@ -33,8 +27,8 @@ config SAMPLE_BT_AUDIO_PLAYBACK_SINK_I2S
 	depends on $(dt_alias_enabled,i2s-codec-tx) && $(dt_nodelabel_enabled,audio_codec)
 	help
 	  Stream decoded PCM out of the SoC I2S peripheral to an external codec
-	  driven through the audio_codec API. Requires the i2s_codec_tx DT alias
-	  and an audio_codec node.
+	  driven through the audio_codec API. Requires an i2s-codec-tx DT alias for the
+	  I2S that feeds the codec and an audio_codec node.
 
 config SAMPLE_BT_AUDIO_PLAYBACK_SINK_NONE
 	bool "None (decode only)"
@@ -85,14 +79,6 @@ config SAMPLE_BT_AUDIO_PLAYBACK_CODEC_CLOCK_CONTROLLER
 	  Configure the codec to supply the I2S bit and frame clocks, and the
 	  SoC I2S peripheral to receive them.
 
-config SAMPLE_BT_AUDIO_PLAYBACK_FULL_DUPLEX
-	bool "Keep the codec configured for playback and capture"
-	depends on SAMPLE_BT_AUDIO_PLAYBACK_48KHZ
-	help
-	  Enable both codec routes and keep the codec powered when playback
-	  stops. The capture user must configure the shared interface at boot
-	  and use the same PCM format for the lifetime of the application.
-
 config SAMPLE_BT_AUDIO_PLAYBACK_MCLK_FREQUENCY
 	int "Codec MCLK input frequency in Hz"
 	range 0 $(INT32_MAX)
@@ -117,12 +103,11 @@ config SAMPLE_BT_AUDIO_PLAYBACK_I2S_DMA_BLOCK_COUNT
 	  latency.
 
 config SAMPLE_BT_AUDIO_PLAYBACK_CODEC_VOL_MIN
-	int "Codec output volume at the bottom of the VCS range"
+	int "Codec output volume at VCS volume 0"
 	default 0
 	help
 	  Value written to AUDIO_PROPERTY_OUTPUT_VOLUME when the VCS volume
-	  is 0. Output is also muted at VCS volume 0. The units and range are
-	  codec-specific: WM8962 uses
+	  is 0. The units and range are codec-specific: WM8962 uses
 	  a 0..127 register, while codecs such as TLV320 express volume in dB
 	  and use a negative range (e.g. -156). The VCS 0..255 scale is mapped
 	  linearly onto CODEC_VOL_MIN..CODEC_VOL_MAX, so boards should set
@@ -145,5 +130,3 @@ module-str = LE Audio playback helper
 source "subsys/logging/Kconfig.template.log_config"
 
 endif # SAMPLE_BT_AUDIO_PLAYBACK
-
-rsource "Kconfig.capture"

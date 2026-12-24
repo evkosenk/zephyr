@@ -110,7 +110,7 @@ static void codec_lock_give(void)
 static void stop_codec_output(void)
 {
 	CODEC_LOCK_ASSERT();
-	if (!IS_ENABLED(CONFIG_SAMPLE_BT_AUDIO_PLAYBACK_FULL_DUPLEX)) {
+	if (!IS_ENABLED(CONFIG_SAMPLE_BT_AUDIO_BIDIRECTIONAL)) {
 		audio_codec_stop_output(codec_dev);
 	}
 }
@@ -137,7 +137,7 @@ static void apply_volume(void)
 		LOG_ERR("codec volume set failed: %d", ret);
 	}
 
-	val.mute = cached_mute || cached_vcs_volume == 0U;
+	val.mute = cached_mute;
 	ret = audio_codec_set_property(codec_dev, AUDIO_PROPERTY_OUTPUT_MUTE,
 				       AUDIO_CHANNEL_ALL, val);
 	if (ret != 0) {
@@ -203,7 +203,7 @@ static int configure_i2s_and_codec(void)
 	CODEC_LOCK_ASSERT();
 
 	codec_cfg.mclk_freq = (uint32_t)CONFIG_SAMPLE_BT_AUDIO_PLAYBACK_MCLK_FREQUENCY;
-	codec_cfg.dai_route = IS_ENABLED(CONFIG_SAMPLE_BT_AUDIO_PLAYBACK_FULL_DUPLEX) ?
+	codec_cfg.dai_route = IS_ENABLED(CONFIG_SAMPLE_BT_AUDIO_BIDIRECTIONAL) ?
 			      AUDIO_ROUTE_PLAYBACK_CAPTURE : AUDIO_ROUTE_PLAYBACK;
 	codec_cfg.dai_type = AUDIO_DAI_TYPE_I2S;
 	codec_cfg.dai_cfg.i2s.word_size = SAMPLE_BIT_WIDTH;
@@ -268,7 +268,7 @@ int sample_bt_audio_pcm_sink_configure(const struct sample_bt_audio_pcm_sink_cfg
 		  cfg->channels != sink_cfg.channels || cfg->bits != sink_cfg.bits ||
 		  cfg->block_bytes != sink_cfg.block_bytes;
 
-	if (IS_ENABLED(CONFIG_SAMPLE_BT_AUDIO_PLAYBACK_FULL_DUPLEX) &&
+	if (IS_ENABLED(CONFIG_SAMPLE_BT_AUDIO_BIDIRECTIONAL) &&
 	    atomic_get(&configured) != 0 && changed) {
 		codec_lock_give();
 		return -EBUSY;

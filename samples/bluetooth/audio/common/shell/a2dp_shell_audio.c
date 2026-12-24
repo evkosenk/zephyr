@@ -112,7 +112,7 @@ static int configure_audio(struct bt_a2dp_stream *stream)
 		if (err != 0) {
 			return err;
 		}
-		err = audio_capture_init();
+		err = sample_bt_audio_capture_init();
 		if (err != 0) {
 			return err;
 		}
@@ -199,7 +199,6 @@ static bool source_pdu_has_room(struct bt_a2dp_stream *stream, const struct net_
 static void source_pcm_received(const int16_t *samples, size_t frames, void *user_data)
 {
 	struct bt_a2dp_stream *stream = user_data;
-	const size_t mic_slot = IS_ENABLED(CONFIG_SAMPLE_TMAP_AUDIO_CAPTURE_HEADSET_MIC) ? 0U : 1U;
 	struct net_buf *buf = NULL;
 	uint8_t *sbc_hdr = NULL;
 	uint8_t frame_count = 0U;
@@ -209,7 +208,7 @@ static void source_pcm_received(const int16_t *samples, size_t frames, void *use
 	}
 
 	for (size_t i = 0U; i < frames; i++) {
-		const int16_t mic_sample = samples[i * A2DP_PCM_CHANNELS + mic_slot];
+		const int16_t mic_sample = samples[i];
 		uint32_t encoded_size;
 
 		source_frame[source_samples_in_frame * A2DP_PCM_CHANNELS] = mic_sample;
@@ -272,7 +271,7 @@ static int start_audio(struct bt_a2dp_stream *stream)
 		if (stream != source_stream) {
 			return -ENOTSUP;
 		}
-		err = audio_capture_start_pcm(source_pcm_received, stream);
+		err = sample_bt_audio_capture_start_pcm(source_pcm_received, stream);
 		if (err == 0) {
 			atomic_set(&source_running, 1);
 		}
@@ -299,7 +298,7 @@ static void stop_audio(struct bt_a2dp_stream *stream)
 		return;
 	}
 	if (stream->local_ep->sep.sep_info.tsep == BT_AVDTP_SOURCE) {
-		audio_capture_stop_pcm(stream);
+		sample_bt_audio_capture_stop_pcm(stream);
 		atomic_set(&source_running, 0);
 		source_samples_in_frame = 0U;
 	} else {

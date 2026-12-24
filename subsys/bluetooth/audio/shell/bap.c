@@ -209,7 +209,8 @@ int bt_shell_audio_register(const struct bt_shell_audio_ops *ops)
 	}
 	if (ops == NULL || ops->init == NULL || ops->sink_cap == NULL || ops->source_cap == NULL ||
 	    ops->config == NULL || ops->qos == NULL || ops->start == NULL || ops->stop == NULL ||
-	    ops->release == NULL || ops->recv == NULL || ops->volume_changed == NULL) {
+	    ops->release == NULL || ops->recv == NULL || ops->sent == NULL ||
+	    ops->volume_changed == NULL) {
 		return -EINVAL;
 	}
 	if (audio_ops != NULL) {
@@ -588,7 +589,12 @@ static void lc3_sent_cb(struct bt_bap_stream *bap_stream)
 {
 	struct shell_stream *sh_stream = shell_stream_from_bap_stream(bap_stream);
 
-	if (!sh_stream->is_tx || sh_stream->external_audio) {
+	if (sh_stream->external_audio) {
+		audio_ops->sent(bap_stream);
+		return;
+	}
+
+	if (!sh_stream->is_tx) {
 		return;
 	}
 
@@ -973,7 +979,7 @@ static int lc3_config(struct bt_conn *conn, const struct bt_bap_ep *ep, enum bt_
 
 	set_unicast_stream(*stream);
 
-	*pref = audio_ops != NULL && audio_ops->qos_pref != NULL ? *audio_ops->qos_pref : qos_pref;
+	*pref = audio_ops != NULL ? audio_ops->qos_pref : qos_pref;
 
 	return 0;
 }
@@ -1012,7 +1018,7 @@ static int lc3_reconfig(struct bt_bap_stream *stream, enum bt_audio_dir dir,
 		set_unicast_stream(stream);
 	}
 
-	*pref = audio_ops != NULL && audio_ops->qos_pref != NULL ? *audio_ops->qos_pref : qos_pref;
+	*pref = audio_ops != NULL ? audio_ops->qos_pref : qos_pref;
 
 	return 0;
 }

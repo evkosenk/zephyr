@@ -31,8 +31,10 @@ the application retains the shell's packet and sine-wave behavior.
 
 The backend reserves one stream per direction until release. Stopping one direction does not stop
 the other. Playback accepts mono or stereo LC3 at 16, 32, or 48 kHz; capture encodes mono LC3 at
-32 kHz. Both directions require 10 ms frames, one frame block per SDU, and unframed QoS with a
-10 ms interval. Each channel uses 30 to 155 octets per frame.
+8, 16, 24, 32, or 48 kHz. Both directions require 10 ms frames, one frame block per SDU, and
+unframed QoS with a 10 ms interval. Each channel uses 30 to 155 octets per frame.
+The backend advertises a 20 to 40 ms presentation delay range and prefers the LE 2M PHY,
+two retransmissions, and a maximum transport latency of 10 ms.
 
 Building
 ========
@@ -90,5 +92,5 @@ frees the stream reservation for a later connection.
 backend. Sine-wave transmission tests a generated signal, not the local microphone.
 
 VCP volume and mute changes control headphone playback without stopping capture. On the RT1170,
-nonzero VCP volume maps to a codec gain of -30 to 0 dB; zero mutes playback. The default VCP volume
+VCP volume maps to a codec gain of -30 to 0 dB independently of mute. The default VCP volume
 is 100 of 255. Keep headphones off your ears when first testing a new setup.

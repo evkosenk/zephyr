@@ -20,8 +20,7 @@
 struct bt_shell_audio_ops {
 	const struct bt_audio_codec_cap *sink_cap;
 	const struct bt_audio_codec_cap *source_cap;
-	/* Optional backend preferences; NULL retains the shell defaults. */
-	const struct bt_bap_qos_cfg_pref *qos_pref;
+	struct bt_bap_qos_cfg_pref qos_pref;
 	enum bt_audio_context sink_contexts;
 	enum bt_audio_context source_contexts;
 	int (*init)(void);
@@ -32,6 +31,7 @@ struct bt_shell_audio_ops {
 	int (*start)(struct bt_bap_stream *stream);
 	void (*stop)(struct bt_bap_stream *stream);
 	void (*release)(struct bt_bap_stream *stream);
+	void (*sent)(struct bt_bap_stream *stream);
 	void (*recv)(struct bt_bap_stream *stream, const struct bt_iso_recv_info *info,
 		     struct net_buf *buf);
 	/* May be called before init, so the backend must cache the volume state. */

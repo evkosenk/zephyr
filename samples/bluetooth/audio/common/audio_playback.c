@@ -341,8 +341,8 @@ static void bringup_work_handler(struct k_work *work)
 	}
 
 	const struct sample_bt_audio_pcm_cfg *cfg = &local_cfg;
-	const uint32_t pcm_rate = IS_ENABLED(CONFIG_SAMPLE_BT_AUDIO_PLAYBACK_48KHZ) ?
-				 48000U : cfg->freq_hz;
+	const uint32_t pcm_rate = IS_ENABLED(CONFIG_SAMPLE_BT_AUDIO_BIDIRECTIONAL) ?
+				  SAMPLE_BT_AUDIO_SHARED_PCM_RATE_HZ : cfg->freq_hz;
 
 	samples_per_frame = (uint32_t)(((uint64_t)pcm_rate * (uint64_t)cfg->frame_duration_us) /
 				       USEC_PER_SEC);
@@ -356,7 +356,7 @@ static void bringup_work_handler(struct k_work *work)
 	active_cfg = *cfg;
 
 	err = sample_bt_audio_lc3_decode_setup(cfg->freq_hz, cfg->frame_duration_us,
-					       cfg->chan_cnt);
+					       cfg->chan_cnt, pcm_rate);
 	if (err != 0) {
 		LOG_ERR("LC3 decoder setup failed: %d", err);
 		return;

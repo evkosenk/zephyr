@@ -12,3 +12,4 @@ target_sources(app PRIVATE
   src/main.c
   "${ZEPHYR_BASE}/samples/bluetooth/audio/common/audio_capture.c"
 )
+target_link_options(app PUBLIC "-Wl,--wrap=bt_bap_stream_send")
