@@ -393,9 +393,19 @@ static int sink_play_pcm(const int16_t *decoded, size_t samples)
 {
 	for (size_t i = 0U; i < samples; i++) {
 		int16_t *block = sink_blocks[sink_blocks_ready];
+		int16_t *out = &block[pcm_samples_in_block * channel_count];
+		const int16_t *in = &decoded[i * channel_count];
 
-		block[pcm_samples_in_block * channel_count] = decoded[i * channel_count];
-		block[pcm_samples_in_block * channel_count + 1U] = decoded[i * channel_count + 1U];
+		if (IS_ENABLED(CONFIG_BOARD_MIMXRT1170_EVK)) {
+			/* Work around distorted vocals on RT1170 with dual mono. */
+			int32_t sum = (int32_t)in[0] + in[1];
+
+			out[0] = (int16_t)(sum / 2);
+			out[1] = out[0];
+		} else {
+			out[0] = in[0];
+			out[1] = in[1];
+		}
 		pcm_samples_in_block++;
 		if (pcm_samples_in_block == A2DP_PCM_SAMPLES_PER_BLOCK) {
 			int err;
