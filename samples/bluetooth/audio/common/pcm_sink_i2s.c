@@ -36,6 +36,13 @@
 
 #include <pcm_sink.h>
 
+#if defined(CONFIG_BT_SHELL) && DT_NODE_HAS_COMPAT(DT_NODELABEL(audio_codec), wolfson_wm8962)
+#define WM8962_SHELL_DIAG
+#include <zephyr/drivers/i2c.h>
+#include <zephyr/shell/shell.h>
+#include <zephyr/sys/byteorder.h>
+#endif
+
 LOG_MODULE_DECLARE(sample_bt_audio_playback, CONFIG_SAMPLE_BT_AUDIO_PLAYBACK_LOG_LEVEL);
 
 #define I2S_CODEC_TX_NODE DT_ALIAS(i2s_codec_tx)
@@ -381,8 +388,183 @@ void sample_bt_audio_pcm_sink_stop(void)
 	codec_lock_give();
 }
 
+#ifdef WM8962_SHELL_DIAG
+enum pcm_mode {
+	PCM_STEREO,
+	PCM_MONO,
+	PCM_LEFT,
+	PCM_RIGHT,
+	PCM_TONE_LEFT,
+	PCM_TONE_RIGHT,
+	PCM_TONE_BOTH,
+};
+
+static atomic_t pcm_mode;
+static const struct i2c_dt_spec wm_bus = I2C_DT_SPEC_GET(DT_NODELABEL(audio_codec));
+
+static int wm_read(uint8_t reg, uint16_t *value)
+{
+	uint8_t addr[] = {0U, reg};
+	uint8_t data[2];
+	int err = i2c_write_read_dt(&wm_bus, addr, sizeof(addr), data, sizeof(data));
+
+	if (err == 0) {
+		*value = sys_get_be16(data);
+	}
+	return err;
+}
+
+static int wm_route(bool direct)
+{
+	static uint16_t saved[2];
+	static bool saved_valid;
+	int err;
+
+	CODEC_LOCK_ASSERT();
+	if (!saved_valid) {
+		if (!direct) {
+			return -ENOENT;
+		}
+		for (size_t i = 0U; i < ARRAY_SIZE(saved); i++) {
+			err = wm_read(0x64U + i, &saved[i]);
+			if (err != 0) {
+				return err;
+			}
+		}
+		saved_valid = true;
+	}
+
+	/* Match the SDK's direct DAC routing for the two headphone mixers. */
+	for (size_t i = 0U; i < ARRAY_SIZE(saved); i++) {
+		uint8_t data[4] = {0U, 0x64U + i};
+		uint16_t value = direct ? 0U : saved[i];
+		uint16_t actual;
+
+		sys_put_be16(value, &data[2]);
+		err = i2c_write_dt(&wm_bus, data, sizeof(data));
+		if (err != 0) {
+			return err;
+		}
+		err = wm_read(data[1], &actual);
+		if (err != 0 || actual != value) {
+			return err != 0 ? err : -EIO;
+		}
+	}
+	saved_valid = direct;
+	return 0;
+}
+
+static int cmd_stereo(const struct shell *sh, size_t argc, char **argv)
+{
+	static const char *const modes[] = {
+		"original", "mono", "left", "right", "tone-left", "tone-right", "tone-both",
+	};
+	static const uint8_t regs[] = {
+		0x02U, 0x03U, 0x04U, 0x05U, 0x06U, 0x07U, 0x08U, 0x09U, 0x0AU, 0x0BU,
+		0x0EU, 0x19U, 0x1AU, 0x1BU, 0x38U, 0x39U, 0x3AU, 0x64U, 0x65U,
+	};
+	int err = 0;
+
+	ARG_UNUSED(argc);
+	for (size_t i = 0U; i < ARRAY_SIZE(modes); i++) {
+		if (strcmp(argv[1], modes[i]) == 0) {
+			atomic_set(&pcm_mode, i);
+			shell_print(sh, "PCM: %s", modes[i]);
+			return 0;
+		}
+	}
+
+	codec_lock_take();
+	if (atomic_get(&configured) == 0) {
+		err = -EAGAIN;
+	} else if (strcmp(argv[1], "dump") == 0) {
+		uint16_t values[ARRAY_SIZE(regs)];
+
+		for (size_t i = 0U; i < ARRAY_SIZE(regs); i++) {
+			err = wm_read(regs[i], &values[i]);
+			if (err != 0) {
+				break;
+			}
+		}
+		codec_lock_give();
+		if (err == 0) {
+			shell_print(sh, "PCM: %s", modes[atomic_get(&pcm_mode)]);
+			for (size_t i = 0U; i < ARRAY_SIZE(regs); i++) {
+				shell_print(sh, "R%02x = 0x%04x", regs[i], values[i]);
+			}
+			return 0;
+		}
+		shell_error(sh, "WM8962 read failed: %d", err);
+		return err;
+	} else if (strcmp(argv[1], "direct") == 0 || strcmp(argv[1], "restore") == 0) {
+		err = wm_route(strcmp(argv[1], "direct") == 0);
+	} else {
+		err = -EINVAL;
+	}
+	codec_lock_give();
+	if (err != 0) {
+		shell_error(sh, "stereo %s failed: %d", argv[1], err);
+	} else {
+		shell_print(sh, "Headphone routing: %s", argv[1]);
+	}
+	return err;
+}
+
+SHELL_CMD_ARG_REGISTER(stereo, NULL,
+		       "dump | direct | restore | original | mono | left | right | "
+		       "tone-left | tone-right | tone-both", cmd_stereo, 2, 0);
+
+static void pcm_test(int16_t *pcm, size_t frames, enum pcm_mode mode)
+{
+	/* 1 kHz at 48 kHz, -24 dBFS. Each 10 ms block contains ten cycles. */
+	static const int16_t sine[] = {
+		0, 267, 530, 784, 1024, 1247, 1448, 1625, 1774, 1892, 1978, 2031,
+		2048, 2031, 1978, 1892, 1774, 1625, 1448, 1247, 1024, 784, 530, 267,
+		0, -267, -530, -784, -1024, -1247, -1448, -1625, -1774, -1892, -1978, -2031,
+		-2048, -2031, -1978, -1892, -1774, -1625, -1448, -1247, -1024, -784, -530, -267,
+	};
+
+	for (size_t i = 0U; i < frames; i++, pcm += 2) {
+		if (mode == PCM_MONO) {
+			pcm[0] = (int16_t)(((int32_t)pcm[0] + pcm[1]) / 2);
+			pcm[1] = pcm[0];
+		} else if (mode == PCM_LEFT) {
+			pcm[1] = 0;
+		} else if (mode == PCM_RIGHT) {
+			pcm[0] = 0;
+		} else {
+			int16_t tone = sine[i % ARRAY_SIZE(sine)];
+
+			pcm[0] = mode == PCM_TONE_RIGHT ? 0 : tone;
+			pcm[1] = mode == PCM_TONE_LEFT ? 0 : tone;
+		}
+	}
+}
+#endif /* WM8962_SHELL_DIAG */
+
 int sample_bt_audio_pcm_sink_write(void *block, size_t bytes)
 {
+#ifdef WM8962_SHELL_DIAG
+	enum pcm_mode mode = atomic_get(&pcm_mode);
+
+	if (mode != PCM_STEREO && bytes == SAMPLE_BT_AUDIO_PCM_SINK_MAX_BLOCK_BYTES &&
+	    sink_cfg.block_bytes == bytes && sink_cfg.sample_rate_hz == 48000U) {
+		void *test_block;
+		int err;
+
+		err = k_mem_slab_alloc(&i2s_mem_slab, &test_block, K_MSEC(I2S_TIMEOUT_MS));
+		if (err != 0) {
+			return err;
+		}
+		memcpy(test_block, block, bytes);
+		pcm_test(test_block, SAMPLE_BT_AUDIO_PCM_SINK_MAX_SAMPLES, mode);
+		err = i2s_write(codec_tx, test_block, bytes);
+		if (err != 0) {
+			k_mem_slab_free(&i2s_mem_slab, test_block);
+		}
+		return err;
+	}
+#endif
 	return i2s_buf_write(codec_tx, block, bytes);
 }
 
